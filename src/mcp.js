@@ -1,0 +1,585 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+
+import { createRuntime, runCua } from "./index.js";
+import { statusOf } from "./loop.js";
+
+const USAGE = [
+  "cua-plugin: one MCP tool (cua_run) around a cloud System 2 + System 1 executor.",
+  "Run src/mcp.js over stdio, or call cua_run from an MCP client.",
+  "One task runs at a time per server process; cua_run is synchronous.",
+  "Gateway URL, API key and model names live at the top of src/model.js; GW_KEY overrides the key.",
+  "Environment: CUA_DRIVER_BIN, CUA_DRIVER_ARGS, CUA_PLUGIN_* tuning knobs.",
+].join("\n");
+
+// [环境变量名, 下限, 上限, 是否整数]；只覆盖默认值，缺省时用 index.js 的 DEFAULTS
+const KNOBS = {
+  minConfidence: ["CUA_PLUGIN_MIN_CONFIDENCE", 0, 1, false],
+  minMargin: ["CUA_PLUGIN_MIN_MARGIN", 0, 1, false],
+  maxSteps: ["CUA_PLUGIN_MAX_STEPS", 1, 100, true],
+  maxElements: ["CUA_PLUGIN_MAX_ELEMENTS", 1, 10000, true],
+  desktopMaxDimension: ["CUA_PLUGIN_DESKTOP_MAX_DIM", 0, 4000, true],
+  verifyImageDimension: ["CUA_PLUGIN_VERIFY_IMAGE_DIM", 0, 4000, true],
+  s2ThinkingBudget: ["CUA_PLUGIN_S2_THINKING_BUDGET", 0, 4000, true],
+  taskTimeoutMs: ["CUA_PLUGIN_TASK_TIMEOUT_MS", 1000, 1800000, true],
+  decideTimeoutMs: ["CUA_PLUGIN_DECIDE_TIMEOUT_MS", 1000, 60000, true],
+  chatTimeoutMs: ["CUA_PLUGIN_CHAT_TIMEOUT_MS", 1000, 60000, true],
+  driverTimeoutMs: ["CUA_PLUGIN_DRIVER_TIMEOUT_MS", 1000, 120000, true],
+};
+
+const PROTOCOL_VERSION = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const SERVER_INFO = { name: "cua-plugin", version: "0.1.0" };
+// 这些状态在 MCP 层算工具执行失败；needs_input 是“等人工决定”，不算协议错误
+const ERROR_STATUSES = new Set(["failed", "unsupported", "cancelled"]);
+const RUN_STATUSES = ["succeeded", "dry_run", "needs_input", "failed", "unsupported", "cancelled"];
+const RUN_STATUS_SET = new Set(RUN_STATUSES);
+
+function fail(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function negotiateVersion(requested) {
+  return SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSION;
+}
+
+function envOverrides(env) {
+  const overrides = {};
+  for (const [key, [name, min, max, integer]] of Object.entries(KNOBS)) {
+    const raw = env[name];
+    if (raw === undefined || raw === "") continue;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < min || value > max) {
+      throw fail("config_invalid", `${name} must be a number in [${min}, ${max}]`);
+    }
+    overrides[key] = integer ? Math.trunc(value) : value;
+  }
+  if (env.CUA_DRIVER_BIN) overrides.driverBin = env.CUA_DRIVER_BIN;
+  if (env.CUA_DRIVER_ARGS) overrides.driverArgs = env.CUA_DRIVER_ARGS.split(/\s+/).filter(Boolean);
+  if (env.CUA_PLUGIN_S2_THINKING) {
+    const value = env.CUA_PLUGIN_S2_THINKING.toLowerCase();
+    overrides.s2Thinking = value === "1" || value === "true" || value === "yes";
+  }
+  // 逗号分隔；设为空字符串表示不排除任何应用
+  if (env.CUA_PLUGIN_EXCLUDE_APPS !== undefined) {
+    overrides.excludeApps = env.CUA_PLUGIN_EXCLUDE_APPS.split(",").map((name) => name.trim()).filter(Boolean);
+  }
+  return overrides;
+}
+
+function createLog(env) {
+  const raw = env.CUA_PLUGIN_LOG_PATH ?? path.join(os.homedir(), ".cua-plugin", "events.jsonl");
+  if (!raw || raw === "off") return undefined;
+  const logPath = raw.replace(/^~(?=\/)/, os.homedir());
+  let ready = false;
+  return (type, fields = {}) => {
+    try {
+      if (!ready) {
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        ready = true;
+      }
+      fs.appendFileSync(logPath, `${JSON.stringify({ ts: new Date().toISOString(), type, ...fields })}\n`);
+    } catch {
+      // auditing must never break a run
+    }
+  };
+}
+
+// ---- cua_run：对外的唯一工具 ----
+
+const MAX_TASK_CHARS = 500;
+const MAX_PROCESS_LINES = 100;
+const MAX_PROCESS_CHARS = 160;
+const MAX_CONCLUSION_CHARS = 300;
+
+// 对外只给五样东西：原始任务、状态、原因、过程（每 turn 一行）、最终结论。
+// 完整结果仍保留在 index.js / loop.js 里给日志和测试用。
+const RUN_RESULT_SCHEMA = {
+  type: "object",
+  properties: {
+    task: { type: "string", description: "The original goal, unchanged (capped at 500 characters)." },
+    status: {
+      type: "string",
+      enum: RUN_STATUSES,
+      description:
+        "Final run status: succeeded, dry_run, needs_input, failed, unsupported, or cancelled. Branch on it: succeeded → continue with your next step; needs_input → ask the user or replan; failed/unsupported → inspect reason, then replan or take over.",
+    },
+    reason: {
+      type: ["string", "null"],
+      description: "Machine-readable reason code (for example busy, low_confidence, config_invalid); null when none.",
+    },
+    process: {
+      type: "array",
+      items: { type: "string" },
+      description: "One compact line per executed turn: `<turn>. <action> -> <assert>`.",
+    },
+    conclusion: { type: "string", description: "Final status and outcome in one sentence (capped at 300 characters)." },
+  },
+  required: ["task", "status", "reason", "process", "conclusion"],
+  additionalProperties: false,
+};
+
+export const cuaRunTool = {
+  name: "cua_run",
+  title: "Run one short computer-use step",
+  description:
+    "Execute ONE short, deterministic computer-use step on the local desktop, synchronously. You, the calling agent, own planning " +
+    "and decomposition: this tool keeps no memory between calls and will not carry a multi-step workflow forward.\n\n" +
+    "HOW TO CALL\n" +
+    "- Split the task yourself into atomic steps, each with one target window, one action, and one visible result. " +
+    "Call cua_run once per step, then read status and conclusion before choosing the next step.\n" +
+    "- Do not send a whole workflow (\"log in, search, add to cart, and pay\") or an open-ended goal. If the request " +
+    "needs several screens or decisions, do the decomposition yourself and send only the next single step.\n" +
+    "- Good goal: \"Click the button labeled Next in the Settings window.\" Bad goal: \"Set up my account.\"\n" +
+    "- Pass window explicitly whenever it is known; omitting it asks System 2 to pick and launch an app, which is " +
+    "less deterministic. Set success_text to a concrete string that becomes visible when this step succeeds. Keep " +
+    "max_steps small (1-5): 100 is a hard ceiling, not a target.\n\n" +
+    "Each turn observes the target window (app-window screenshot, accessibility tree, desktop screenshot), System 2 " +
+    "picks one instruction plus candidate elements, the cloud System 1 model chooses one candidate, cua-driver " +
+    "performs it, and the result is verified. One task runs at a time per server process: a concurrent call returns " +
+    "immediately with a conclusion starting `needs_input: busy`.\n\n" +
+    "Returns {task, status, reason, process, conclusion}: the original step, a machine-readable status and reason, " +
+    "one compact line per turn, and a one-sentence outcome. Branch on status: succeeded -> continue with your next " +
+    "step; needs_input -> ask the user or change approach; failed/unsupported -> inspect reason, then replan or take " +
+    "over. Dry-run by default: pass execute=true only for the step you intend to perform. Cancel with " +
+    "notifications/cancelled; send _meta.progressToken for progress.",
+  inputSchema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      goal: {
+        type: "string",
+        minLength: 1,
+        maxLength: 500,
+        description:
+          "One atomic, deterministic step to perform, not a whole workflow. State the single action and the visible result you expect (1-500 characters). Decompose multi-step work yourself and call this tool once per step.",
+      },
+      window: {
+        anyOf: [{ type: "string", minLength: 1, maxLength: 200 }, { type: "integer", minimum: 1 }],
+        description:
+          "Window title, app name, or pid (string or integer). Pass it explicitly for every step when known. Omit only when the target app is unknown, which lets System 2 pick and launch an application. Ambiguous titles are refused.",
+      },
+      success_text: {
+        type: "string",
+        minLength: 1,
+        maxLength: 120,
+        description:
+          "Text that must be visible in the accessibility tree (element labels) or in the window title before this step reports success. Prefer a concrete marker for every step; omit only for launch/activate steps with no textual result.",
+      },
+      max_steps: {
+        type: "integer",
+        minimum: 1,
+        maximum: 100,
+        default: 100,
+        description:
+          "Maximum turns for this one step. Keep it small (1-5) because this tool is for short-horizon steps; 100 is the hard ceiling, not a target. One turn is observe → plan → decide → act → observe → verify.",
+      },
+      execute: {
+        type: "boolean",
+        default: false,
+        description:
+          "Actually perform the action. Default is a dry run. Set true only after you have decomposed the step and intend to execute it.",
+      },
+    },
+    required: ["goal"],
+  },
+  outputSchema: RUN_RESULT_SCHEMA,
+  annotations: {
+    title: "Run one short computer-use step",
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
+};
+
+function cancelledResult() {
+  return { status: "cancelled", reason: "cancelled", message: "task cancelled by the client" };
+}
+
+function clip(text, max) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function runStatus(result) {
+  const status = result && typeof result.status === "string" ? result.status : "failed";
+  return RUN_STATUS_SET.has(status) ? status : "failed";
+}
+
+function runReason(result) {
+  return result && result.reason ? String(result.reason) : null;
+}
+
+function conclusionOf(result, status, reason) {
+  const message = result && result.message ? String(result.message) : "";
+  const last = result && result.last_state ? String(result.last_state) : "";
+  if (status === "succeeded") {
+    return clip(`succeeded: ${message || "task completed"}${last ? ` (${last})` : ""}`, MAX_CONCLUSION_CHARS);
+  }
+  if (status === "dry_run") {
+    const description = result && result.decision && result.decision.description;
+    const detail = description || (message && !/^decided but not executed/i.test(message) ? message : "");
+    return clip(`dry_run: would ${detail || "take no action"}`, MAX_CONCLUSION_CHARS);
+  }
+  if (status === "needs_input") {
+    return clip(`needs_input: ${reason || "input required"}${message ? ` — ${message}` : ""}`, MAX_CONCLUSION_CHARS);
+  }
+  return clip(`${status}: ${reason || "unknown"}${message ? ` — ${message}` : ""}`, MAX_CONCLUSION_CHARS);
+}
+
+export function formatRunResult(result, task = "") {
+  const history = Array.isArray(result && result.history) ? result.history : [];
+  const status = runStatus(result);
+  const reason = runReason(result);
+  const process = history.slice(0, MAX_PROCESS_LINES).map((entry) => {
+    const turn = entry && entry.turn !== undefined && entry.turn !== null ? entry.turn : "?";
+    const action = clip(entry && entry.action, MAX_PROCESS_CHARS) || "(no action)";
+    const assert = entry && entry.assert ? String(entry.assert) : "unverified";
+    return `${turn}. ${action} -> ${assert}`;
+  });
+  if (history.length > MAX_PROCESS_LINES) {
+    process.push(`... (${history.length - MAX_PROCESS_LINES} more turns omitted)`);
+  }
+  return {
+    task: clip(task, MAX_TASK_CHARS),
+    status,
+    reason,
+    process,
+    conclusion: conclusionOf(result, status, reason),
+  };
+}
+
+function toolResult(payload, isError = false) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+    isError: Boolean(isError),
+  };
+}
+
+function toolFailure(err, task = "") {
+  const code = err && typeof err.code === "string" ? err.code : "driver_error";
+  const status = statusOf(code);
+  const payload = formatRunResult(
+    { status, reason: code, message: err && err.message ? err.message : String(err), history: [] },
+    task,
+  );
+  return toolResult(payload, ERROR_STATUSES.has(status));
+}
+
+// 单任务闸门：同一进程同一时间只允许一个 cua_run / observe / act。
+// 第二个请求立即返回 busy，而不是排队——调用方可以马上换策略。
+export function createRunGate(run, { label = "task" } = {}) {
+  if (typeof run !== "function") throw fail("config_invalid", "createRunGate needs a run function");
+  let active = null;
+  return {
+    get active() {
+      return active;
+    },
+    async run(args, context = {}) {
+      if (active) {
+        throw fail("busy", `another ${label} is running (request ${active.id}); this server runs one task at a time`);
+      }
+      const token = Symbol("run");
+      active = { id: context.id, startedAt: Date.now(), token };
+      try {
+        return await run(args, context);
+      } finally {
+        if (active && active.token === token) active = null;
+      }
+    },
+  };
+}
+
+// ---- JSON-RPC / MCP 协议层 ----
+
+export function createProtocol({
+  run,
+  serverInfo = SERVER_INFO,
+  notify = () => {},
+} = {}) {
+  if (typeof run !== "function") throw fail("config_invalid", "createProtocol needs a run function");
+
+  const inflight = new Map();
+
+  const sendProgress = (progressToken, payload) => {
+    if (progressToken === undefined || progressToken === null) return;
+    try {
+      notify({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params: { progressToken, ...payload },
+      });
+    } catch {
+      // progress must never break the task
+    }
+  };
+
+  const handlers = {
+    async initialize(params) {
+      const requested = params && typeof params.protocolVersion === "string" ? params.protocolVersion : null;
+      return {
+        protocolVersion: negotiateVersion(requested),
+        capabilities: { tools: { listChanged: false } },
+        serverInfo,
+        instructions:
+          "You, the calling agent, own task decomposition. cua_run executes ONE short, deterministic step at a time and " +
+          "keeps no memory between calls: split the work into atomic steps, send one step per call, and check " +
+          "status/conclusion before deciding the next step. Pass window and success_text when known; keep max_steps " +
+          "small (1-5). Dry-run by default; pass execute=true to act. Send _meta.progressToken for turn progress; " +
+          "send notifications/cancelled to stop.",
+      };
+    },
+    async "tools/list"() {
+      return { tools: [cuaRunTool] };
+    },
+    async "tools/call"(params, context = {}) {
+      const name = params && params.name;
+      if (name !== cuaRunTool.name) throw fail("invalid_request", `unknown tool: ${String(name)}`);
+      const args = params && params.arguments && typeof params.arguments === "object" ? params.arguments : {};
+
+      const controller = new AbortController();
+      const requestId = context.id;
+      if (requestId !== undefined && requestId !== null) inflight.set(requestId, controller);
+
+      const progressToken = params && params._meta ? params._meta.progressToken : undefined;
+      // max_steps is an upper bound, not a known total: only report it when the caller named one.
+      const total = Number.isInteger(args.max_steps) ? args.max_steps : null;
+      const progressPayload = (payload) => (total === null ? payload : { ...payload, total });
+      const onEvent =
+        progressToken === undefined || progressToken === null
+          ? undefined
+          : (type, fields = {}) => {
+              if (controller.signal.aborted) return;
+              if (type === "run.start") {
+                sendProgress(progressToken, progressPayload({ progress: 0, message: "task started" }));
+                return;
+              }
+              if (type !== "history") return;
+              const turn = Number(fields.turn) || 0;
+              sendProgress(
+                progressToken,
+                progressPayload({
+                  progress: turn,
+                  message: fields.action ? `${fields.action} -> ${fields.assert}` : `turn ${turn}`,
+                }),
+              );
+            };
+
+      try {
+        const result = await run(args, { id: requestId, signal: controller.signal, onEvent });
+        return toolResult(formatRunResult(result, args.goal), ERROR_STATUSES.has(runStatus(result)));
+      } catch (err) {
+        if (controller.signal.aborted) {
+          // Deliberate deviation: MCP asks the receiver not to answer a cancelled
+          // request, but a final cancelled result gives clients that still await
+          // the call a definite outcome. Documented in MCP.md.
+          return toolResult(formatRunResult(cancelledResult(), args.goal), true);
+        }
+        throw err;
+      } finally {
+        if (requestId !== undefined && requestId !== null) inflight.delete(requestId);
+      }
+    },
+    ping() {
+      return {};
+    },
+  };
+
+  async function handle(message) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request" } };
+    }
+    const { id, method, params } = message;
+    const notification = id === undefined || id === null;
+    if (typeof method !== "string") {
+      return notification ? undefined : { jsonrpc: "2.0", id, error: { code: -32600, message: "invalid request" } };
+    }
+    if (notification) {
+      // MCP 的取消是通知：不发响应，只中断对应的 tools/call
+      if (method === "notifications/cancelled") {
+        const requestId = params && (params.requestId ?? params.request_id);
+        const controller = inflight.get(requestId);
+        if (controller) controller.abort(params && params.reason ? params.reason : "cancelled");
+      }
+      return undefined;
+    }
+    if (!Object.hasOwn(handlers, method)) {
+      return { jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } };
+    }
+    try {
+      const result = await handlers[method](params, { id });
+      return { jsonrpc: "2.0", id, result };
+    } catch (err) {
+      if (method === "tools/call") {
+        const task = params && params.arguments && typeof params.arguments.goal === "string" ? params.arguments.goal : "";
+        return { jsonrpc: "2.0", id, result: toolFailure(err, task) };
+      }
+      return { jsonrpc: "2.0", id, error: { code: -32603, message: err && err.message ? err.message : "internal error" } };
+    }
+  }
+
+  function cancelAll(reason = "cancelled") {
+    for (const controller of inflight.values()) controller.abort(reason);
+  }
+
+  return { handle, handlers, cancelAll };
+}
+
+// ---- stdio 传输层 ----
+
+function writeLine(stream, message) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (typeof stream.off === "function") {
+        stream.off("drain", finish);
+        stream.off("error", finish);
+        stream.off("close", finish);
+      }
+      resolve();
+    };
+    try {
+      const line = `${JSON.stringify(message)}\n`;
+      if (typeof stream.once === "function") {
+        stream.once("drain", finish);
+        // A closed pipe emits 'error'/'close' asynchronously; without these the
+        // promise and the serve loop wait for a 'drain' that never comes.
+        stream.once("error", finish);
+        stream.once("close", finish);
+      }
+      if (stream.write(line)) finish();
+    } catch {
+      finish();
+    }
+  });
+}
+
+export function createServer({ env = process.env, runtimeFactory = createRuntime } = {}) {
+  if (typeof runtimeFactory !== "function") throw fail("config_invalid", "createServer needs a runtimeFactory function");
+  let overrides = {};
+  let configError = null;
+  try {
+    overrides = envOverrides(env);
+  } catch (err) {
+    configError = err;
+  }
+  const log = createLog(env);
+
+  let runtimePromise = null;
+  const getRuntime = () => {
+    if (configError) return Promise.reject(configError);
+    if (!runtimePromise) {
+      runtimePromise = runtimeFactory(overrides, { log }).catch((err) => {
+        runtimePromise = null;
+        throw err;
+      });
+    }
+    return runtimePromise;
+  };
+
+  const gate = createRunGate(async (args, context = {}) => {
+    const runtime = await getRuntime();
+    return runCua(args, runtime, { signal: context.signal, onEvent: context.onEvent });
+  });
+
+  let writeMessage = () => Promise.resolve();
+  const protocol = createProtocol({
+    run: gate.run,
+    notify: (message) => {
+      void writeMessage(message);
+    },
+  });
+
+  async function serve(input = process.stdin, output = process.stdout) {
+    writeMessage = (message) => writeLine(output, message);
+    const rl = createInterface({ input, crlfDelay: Infinity });
+    const pending = new Set();
+
+    // A dead client is a normal shutdown: stop reading and let in-flight calls abort.
+    const stop = () => {
+      protocol.cancelAll("output_error");
+      rl.close();
+    };
+    if (typeof output.on === "function") output.on("error", stop);
+
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        void writeMessage({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } });
+        continue;
+      }
+      // 控制面（initialize / tools/list / ping）不排队；执行面由 gate 保证单任务
+      const task = protocol
+        .handle(message)
+        .then((response) => (response ? writeMessage(response) : undefined))
+        .catch((err) =>
+          writeMessage({
+            jsonrpc: "2.0",
+            id: message && message.id !== undefined ? message.id : null,
+            error: { code: -32603, message: err && err.message ? err.message : "internal error" },
+          }),
+        );
+      pending.add(task);
+      task.finally(() => pending.delete(task));
+    }
+
+    if (typeof output.off === "function") output.off("error", stop);
+    protocol.cancelAll("shutdown");
+    await Promise.allSettled([...pending]);
+    await close();
+  }
+
+  let closed = false;
+  async function close() {
+    protocol.cancelAll("shutdown");
+    if (closed) return;
+    closed = true;
+    if (!runtimePromise) return;
+    try {
+      const runtime = await runtimePromise;
+      if (runtime && typeof runtime.close === "function") runtime.close();
+    } catch {
+      // runtime never started
+    }
+    runtimePromise = null;
+  }
+
+  return { config: overrides, configError, protocol, serve, close, gate };
+}
+
+export async function main() {
+  const server = createServer();
+  if (server.configError) {
+    process.stderr.write(`cua-plugin: ${server.configError.message}\n${USAGE}\n`);
+  }
+  let stopping = false;
+  const shutdown = () => {
+    if (stopping) return;
+    stopping = true;
+    server.close().finally(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.on("close", shutdown);
+  process.stdout.on("error", shutdown);
+  await server.serve();
+}
+
+const isMain = process.argv[1] && process.argv[1].endsWith("mcp.js");
+if (isMain) {
+  main().catch((err) => {
+    process.stderr.write(`cua-plugin: ${err && err.stack ? err.stack : String(err)}\n`);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,10 @@
+{
+  "$comment": "占位清单。dsh 的真实插件格式尚未确认，字段名以 dsh 文档/现有插件为准。",
+  "name": "cua",
+  "version": "0.1.0",
+  "entry": "src/mcp.js",
+  "command": "node",
+  "args": ["src/mcp.js"],
+  "transport": "stdio",
+  "tools": ["cua_run"]
+}
