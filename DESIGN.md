@@ -120,7 +120,7 @@ runCua(input, runtime, options = {})
 
 ```text
 driverBin=cua-driver  driverArgs=[mcp]  executeDefault=false
-minConfidence=0.6  minMargin=0.2  maxSteps=10  maxElements=10000
+minConfidence=0.6  minMargin=0.2  maxSteps=100  maxElements=10000
 desktopMaxDimension=1280  verifyImageDimension=640
 taskTimeoutMs=600000  decideTimeoutMs=30000  chatTimeoutMs=30000  driverTimeoutMs=20000
 s2Available=true  s2Thinking=true  s2ThinkingBudget=128
@@ -399,7 +399,7 @@ export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或�
 | `CUA_DRIVER_BIN` / `CUA_DRIVER_ARGS` | `cua-driver` / `mcp` | driver 启动命令 |
 | `CUA_PLUGIN_MIN_CONFIDENCE` | `0.6` | 低于则 `needs_input` |
 | `CUA_PLUGIN_MIN_MARGIN` | `0.2` | top1−top2 低于则 `needs_input` |
-| `CUA_PLUGIN_MAX_STEPS` | `10` | 单次调用最多 turn 数（省略 `max_steps` 时的默认预算） |
+| `CUA_PLUGIN_MAX_STEPS` | `100` | 单次调用最多 turn 数（硬上限；调用方建议按 3–10 给预算） |
 | `CUA_PLUGIN_MAX_ELEMENTS` | `10000` | 单次 AX 遍历上限（按访问节点计，给小了会静默截断） |
 | `CUA_PLUGIN_TASK_TIMEOUT_MS` | `600000` | 整个任务的时间预算 |
 | `CUA_PLUGIN_DECIDE_TIMEOUT_MS` | `30000` | 单次 S1 决策超时 |

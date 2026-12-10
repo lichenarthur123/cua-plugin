@@ -178,9 +178,9 @@ export const cuaRunTool = {
         type: "integer",
         minimum: 1,
         maximum: 100,
-        default: 10,
+        default: 100,
         description:
-          "Turn budget for this goal; one turn is one action. Set it to the expected action count + 1 (3-10 typical). 100 is the hard ceiling, not a target. If the goal needs more, stop at a decision boundary and send the next goal instead.",
+          "Turn budget for this goal; one turn is one action. Set it to the expected action count + 1 (3-10 typical). The schema default of 100 is a ceiling, not a budget. If the goal needs more, stop at a decision boundary and send the next goal instead.",
       },
       execute: {
         type: "boolean",

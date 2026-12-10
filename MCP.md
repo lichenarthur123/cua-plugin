@@ -85,8 +85,8 @@ JSON-RPC 错误，而是回一个 `isError` 的工具结果（见下一节）。
 2. **在决策边界切开**：搜索结果的挑选、目标未知的链接、必须先读页面再决定的下一步。
    goal 结束在边界上，读 `status` 后再发下一个 goal。
 3. **不可逆动作单独成 goal**：提交、删除、付款，留给用户确认。
-4. **预算按动作数给**：`max_steps` = 预期动作数 + 1（典型 3–10），不是 1；省略时默认 10，
-   100 是硬上限。
+4. **预算按动作数给**：`max_steps` = 预期动作数 + 1（典型 3–10），不是 1。schema 默认值和
+   运行时默认值都是 100，那是硬上限而不是建议预算。
 5. **按结果分支**：`succeeded` 发下一个 goal；`needs_input` 询问用户或换做法；`failed` /
    `unsupported` 读 `reason` 后重新划边界，或由主 agent 接管。
 
@@ -99,7 +99,7 @@ JSON-RPC 错误，而是回一个 `isError` 的工具结果（见下一节）。
 | `goal` | string | 1–500 字，**一个短程 goal**（通常 1–10 个动作），必填 | — |
 | `window` | string \| integer | 标题 / 应用名 / pid；标题最长 200 字 | 省略：由 System 2 从 Apps 里挑，没开就启动 |
 | `success_text` | string | 1–120 字，**执行后才会出现**的文本；不能是屏幕上已有的 label 或按钮 | 无 |
-| `max_steps` | integer | 1–100，**turn 数**预算；动作数 + 1，典型 3–10 | 10 |
+| `max_steps` | integer | 1–100，**turn 数**预算；动作数 + 1，典型 3–10 | 100（上限，不是建议预算） |
 | `execute` | boolean | `true` 才真的动作 | `false`（dry-run） |
 
 `goal` 描述一个可预期的动作序列和终态，例如「在 Settings 窗口把 Name 填成 Ada、Email 填成
