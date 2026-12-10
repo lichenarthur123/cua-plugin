@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { containsText, lastStateOf } from "./window.js";
+import { lastStateOf } from "./window.js";
 
 const NEEDS_INPUT = new Set([
-  "success_text_required",
+  "s2_required",
   "low_confidence",
   "ambiguous_choice",
   "model_abstain",
@@ -258,10 +258,12 @@ export async function runTask(request, env, options = {}) {
     delivery: ctx.action.deliveryMode || null,
   });
 
-  if (request.execute && !request.successText && !ctx.s2.enabled) {
+  if (ctx.signal && ctx.signal.aborted) return ctx.cancelled();
+
+  if (request.execute && !ctx.s2.enabled) {
     return ctx.needsInput(
-      "success_text_required",
-      "execute=true without system 2 requires success_text: success is only reported when it is observed.",
+      "s2_required",
+      "execute=true requires system 2: completion is verified from the observed window.",
     );
   }
 
@@ -292,16 +294,6 @@ async function runTurn(ctx) {
   ctx.turnHead();
   const before = await observe(ctx, { apps: true, no: 1 }); // (1)
   before.view = ctx.view; // 结构化 verify 要拿动作前的 AX 做对比，ctx.view 下一轮会被覆盖
-
-  if (ctx.request.successText && containsText(ctx.view, ctx.request.successText)) {
-    return ctx.finish("succeeded", {
-      reason: null,
-      message: "success text observed",
-      summary: ctx.labels.length ? summarize(ctx.labels) : "success text was already on screen",
-      last_state: lastStateOf(ctx.view),
-      model_revision: null,
-    });
-  }
 
   const blocked = blockedActions(ctx.history);
   const plan = await planTurn(ctx, before, blocked); // (2)
@@ -360,15 +352,6 @@ async function runTurn(ctx) {
     if (ctx.stageBuffer) ctx.flushStages();
   }
 
-  if (ctx.request.successText && containsText(ctx.view, ctx.request.successText)) {
-    return ctx.finish("succeeded", {
-      reason: null,
-      message: "success text observed",
-      summary: summarize(ctx.labels),
-      last_state: lastStateOf(ctx.view),
-      model_revision: null,
-    });
-  }
   return null;
 }
 
@@ -687,19 +670,10 @@ async function planTurn(ctx, obs, blocked = []) {
   return plan;
 }
 
-// S2 说完成：没有窗口时拒绝；给了 success_text 但屏上没有、或完成校验找不到证据时，最多拒绝三次
+// S2 说完成：没有窗口时拒绝；完成校验找不到证据时，最多拒绝三次
 async function doneOrReject(ctx, plan) {
   if (ctx.view && ctx.view.none) {
     return ctx.needsInput("window_not_ready", "system 2 claimed completion without an observed window");
-  }
-  if (ctx.request.successText && !containsText(ctx.view, ctx.request.successText)) {
-    ctx.event("plan.unverified", { reason: plan.reason || null, missing: "success text not on screen" });
-    ctx.stage(2, "plan", "done rejected · success text not on screen", true);
-    ctx.doneRejected += 1;
-    if (ctx.doneRejected >= 3) {
-      return ctx.needsInput("plan_done_unverified", "system 2 claimed completion three times without success text");
-    }
-    return null;
   }
 
   // 完成声明必须有屏上证据：model 只允许从这次观察里逐字引用一行，窗口还得是任务点名的那个对象

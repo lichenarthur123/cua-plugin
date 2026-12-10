@@ -138,7 +138,7 @@ export function normalizeObservation(raw) {
   if (!obs || typeof obs !== "object") throw fail("driver_error", "window state is not an object");
 
   // driver 把无 token、不可操作的文本叶子（例如计算器的显示值）单独放在 observations。
-  // 它们不能点，但属于屏幕证据：success_text 和 last_state 必须看得到。
+  // 它们不能点，但属于屏幕证据：完成校验和 last_state 必须看得到。
   const listed = Array.isArray(obs.elements) ? obs.elements : [];
   const observations = Array.isArray(obs.observations) ? obs.observations : [];
   const elements = [...listed];
@@ -242,13 +242,6 @@ export function lastStateOf(view) {
   const title = view.windowTitle || view.appName;
   if (!display) return title;
   return title ? `${title} · ${display.label}` : display.label;
-}
-
-export function containsText(view, needle) {
-  if (!view || !needle) return false;
-  const target = needle.toLowerCase();
-  if ((view.windowTitle || "").toLowerCase().includes(target)) return true;
-  return view.elements.some((el) => el.label && el.label.toLowerCase().includes(target));
 }
 
 function pickFrontmost(windows) {

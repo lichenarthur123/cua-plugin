@@ -98,7 +98,6 @@ JSON-RPC 错误，而是回一个 `isError` 的工具结果（见下一节）。
 | --- | --- | --- | --- |
 | `goal` | string | 1–500 字，**一个短程 goal**（通常 1–10 个动作），必填 | — |
 | `window` | string \| integer | 标题 / 应用名 / pid；标题最长 200 字 | 省略：由 System 2 从 Apps 里挑，没开就启动 |
-| `success_text` | string | 1–120 字，**执行后才会出现**的文本；不能是屏幕上已有的 label 或按钮 | 无 |
 | `max_steps` | integer | 1–100，**turn 数**预算；动作数 + 1，典型 3–10 | 100（上限，不是建议预算） |
 | `execute` | boolean | `true` 才真的动作 | `false`（dry-run） |
 
@@ -108,7 +107,9 @@ a@b.com，然后点 Create」，而不是「配置好我的账户」；也不要
 
 `window` 是 `anyOf: [string, integer]`，客户端传数字 pid 不会被 schema 拒掉。
 `execute` 没有环境变量默认值：进程里不存在能把省略的 `execute` 变成真执行的开关，
-schema 说 dry-run，实际就是 dry-run。
+schema 说 dry-run，实际就是 dry-run。`execute=true` 需要 System 2：完成由 System 2 的
+`done` + `confirmDone` 对照观察判定，没有 S2 时返回 `needs_input / s2_required`。
+旧的 `success_text` 已移除，再传会得到 `invalid_request`。
 
 工具标注：`readOnlyHint=false`、`destructiveHint=true`、`idempotentHint=false`、`openWorldHint=true`。
 `title` 同时出现在顶层和 `annotations` 里：前者是 2025-06-18 的字段，后者兼容更早的版本。
@@ -157,7 +158,7 @@ cancelled: cancelled — task cancelled by the client
 - `unsupported`：`unsupported`、`no_candidates`
 - `needs_input`：`busy`、`stalled`、`low_confidence`、`ambiguous_choice`、`model_abstain`、
   `model_error`、`invalid_decision`、`window_ambiguous`、`window_not_ready`、
-  `plan_done_unverified`、`success_text_required`
+  `plan_done_unverified`、`s2_required`
 - `failed`：其余（`driver_error`、`driver_refused`、`api_unavailable`、`config_invalid`、
   `invalid_request`、`window_not_found`、`budget_exhausted`、`capture_expired` 等）
 

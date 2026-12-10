@@ -10,6 +10,44 @@ const WINDOW = "Calculator";
 const decideCalls = (model) => model.s1Calls.filter((call) => !call.isVerify);
 const verifyCalls = (model) => model.s1Calls.filter((call) => call.isVerify);
 
+function showsText(view, text) {
+  return (
+    Boolean(view) &&
+    ((view.windowTitle || "").includes(text) ||
+      (view.elements || []).some((el) => typeof el.label === "string" && el.label.includes(text)))
+  );
+}
+
+// 完成只由 S2 声明、再由 confirmDone 对照观察确认。passiveS2 只让 execute 通过前置检查，从不宣告完成。
+function passiveS2() {
+  return {
+    enabled: true,
+    async decide() {
+      return { done: false, stepTask: null, candidates: null };
+    },
+    async confirmDone() {
+      return { complete: true, evidence: null, missing: null };
+    },
+  };
+}
+
+// 观察里出现指定文本时宣告完成，并让 confirmDone 接受它。
+function doneWhen(text) {
+  return {
+    enabled: true,
+    async decide({ view }) {
+      return showsText(view, text)
+        ? { done: true, stepTask: null, candidates: [], reason: `the screen shows ${text}` }
+        : { done: false, stepTask: null, candidates: null };
+    },
+    async confirmDone({ view }) {
+      return showsText(view, text)
+        ? { complete: true, evidence: `${text} is on screen`, missing: null }
+        : { complete: false, evidence: null, missing: `${text} is not on screen` };
+    },
+  };
+}
+
 // 取 S2 用户消息里的纯文本（带图时 content 是分片数组）
 function promptOf(messages) {
   const content = messages && messages[1] && messages[1].content;
@@ -42,13 +80,14 @@ async function runCapturing({ driver, model, s2, input, config = {} }) {
   }
 }
 
-test("loop: 6 x 7 = with success_text succeeds after four clicks", async () => {
+test("loop: 6 x 7 = succeeds after four clicks", async () => {
   const driver = createCalculatorDriver();
   const model = createScriptedModel({ labels: ["6", "×", "7", "="] });
   const result = await run({
     driver,
     model,
-    input: { goal: "Compute 6 x 7 in the calculator.", window: WINDOW, success_text: "42", max_steps: 5, execute: true },
+    s2: doneWhen("42"),
+    input: { goal: "Compute 6 x 7 in the calculator.", window: WINDOW, max_steps: 5, execute: true },
   });
 
   assert.equal(result.status, "succeeded");
@@ -107,7 +146,8 @@ test("loop: a failed assertion is recorded and the run continues", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: "Compute 6 x 7.", window: WINDOW, success_text: "42", max_steps: 4, execute: true },
+    s2: doneWhen("42"),
+    input: { goal: "Compute 6 x 7.", window: WINDOW, max_steps: 5, execute: true },
   });
 
   assert.equal(result.status, "succeeded");
@@ -151,11 +191,12 @@ test("loop: reobserve is recorded as a failed turn", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: "Compute 6 x 7.", window: WINDOW, success_text: "42", max_steps: 5, execute: true },
+    s2: doneWhen("42"),
+    input: { goal: "Compute 6 x 7.", window: WINDOW, max_steps: 6, execute: true },
   });
 
   assert.equal(result.status, "succeeded");
-  assert.equal(result.turns, 5);
+  assert.equal(result.turns, 6);
   assert.equal(result.steps, 4);
   assert.deepEqual(result.history[0], {
     turn: 1,
@@ -172,7 +213,8 @@ test("loop: a window without accessibility asks for a human instead of planning"
   const result = await run({
     driver,
     model,
-    input: { goal: 'Click the "6" button.', window: WINDOW, success_text: "42", execute: true },
+    s2: passiveS2(),
+    input: { goal: 'Click the "6" button.', window: WINDOW, execute: true },
   });
 
   assert.equal(result.status, "needs_input");
@@ -187,8 +229,9 @@ test("loop: configured delivery mode is passed to every action", async () => {
   const result = await run({
     driver,
     model,
+    s2: doneWhen("42"),
     config: { delivery: "foreground" },
-    input: { goal: "Compute 6 x 7 in the calculator.", window: WINDOW, success_text: "42", max_steps: 5, execute: true },
+    input: { goal: "Compute 6 x 7 in the calculator.", window: WINDOW, max_steps: 5, execute: true },
   });
 
   assert.equal(result.status, "succeeded");
@@ -219,7 +262,8 @@ test("loop: low confidence stops for a human", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: 'Click the "6" button.', window: WINDOW, success_text: "42", execute: true },
+    s2: passiveS2(),
+    input: { goal: 'Click the "6" button.', window: WINDOW, execute: true },
     config: { s1Samples: 3 },
   });
 
@@ -234,7 +278,8 @@ test("loop: max_steps stops the run", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: "Compute 6 x 7.", window: WINDOW, success_text: "42", max_steps: 2, execute: true },
+    s2: passiveS2(),
+    input: { goal: "Compute 6 x 7.", window: WINDOW, max_steps: 2, execute: true },
   });
 
   assert.equal(result.status, "failed");
@@ -248,7 +293,8 @@ test("loop: a stale token is retried once with a fresh observation", async () =>
   const result = await run({
     driver,
     model,
-    input: { goal: "Compute 6 x 7.", window: WINDOW, success_text: "42", max_steps: 5, execute: true },
+    s2: doneWhen("42"),
+    input: { goal: "Compute 6 x 7.", window: WINDOW, max_steps: 6, execute: true },
   });
 
   assert.equal(result.status, "succeeded");
@@ -262,7 +308,8 @@ test("loop: repeated stale tokens consume the step budget", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: "Compute 6 x 7.", window: WINDOW, success_text: "42", max_steps: 2, execute: true },
+    s2: passiveS2(),
+    input: { goal: "Compute 6 x 7.", window: WINDOW, max_steps: 2, execute: true },
   });
 
   assert.equal(result.status, "failed");
@@ -271,7 +318,14 @@ test("loop: repeated stale tokens consume the step budget", async () => {
   assert.deepEqual(driver.clicks, []);
 });
 
-test("loop: execute without success_text needs System 2", async () => {
+test("loop: the removed success_text input is refused", () => {
+  assert.throws(
+    () => validateRunRequest({ goal: "Compute 6 x 7.", success_text: "42" }, testConfig()),
+    (err) => err.code === "invalid_request" && /success_text was removed/.test(err.message),
+  );
+});
+
+test("loop: execute needs System 2 to verify completion", async () => {
   const driver = createCalculatorDriver();
   const model = createScriptedModel({ labels: [] });
   const result = await run({
@@ -281,7 +335,7 @@ test("loop: execute without success_text needs System 2", async () => {
   });
 
   assert.equal(result.status, "needs_input");
-  assert.equal(result.reason, "success_text_required");
+  assert.equal(result.reason, "s2_required");
   assert.equal(driver.calls.length, 0);
 });
 
@@ -291,7 +345,8 @@ test("loop: unknown window fails cleanly", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: "Do something.", window: "Nope", success_text: "42", execute: true },
+    s2: passiveS2(),
+    input: { goal: "Do something.", window: "Nope", execute: true },
   });
 
   assert.equal(result.status, "failed");
@@ -306,7 +361,8 @@ test("loop: abstain stops without clicking", async () => {
   const result = await run({
     driver,
     model,
-    input: { goal: "Do something risky.", window: WINDOW, success_text: "42", execute: true },
+    s2: passiveS2(),
+    input: { goal: "Do something risky.", window: WINDOW, execute: true },
   });
 
   assert.equal(result.status, "needs_input");
@@ -356,26 +412,37 @@ test("loop: System 2 can stop before any action", async () => {
   assert.equal(model.s1Calls.length, 0);
 });
 
-test("loop: a done claim without the success text keeps the run going", async () => {
+test("loop: a rejected done claim resumes planning and succeeds once evidence appears", async () => {
   const driver = createCalculatorDriver();
   const model = createScriptedModel({ labels: ["6", "×", "7", "="] });
-  const plans = [
-    { done: true, stepTask: null, reason: "looks done" },
-    { done: false, stepTask: 'Click the "×" button.' },
-    { done: false, stepTask: 'Click the "7" button.' },
-    { done: false, stepTask: 'Click the "=" button.' },
-  ];
-  const s2 = { enabled: true, async decide() { return plans.shift() || { done: false, stepTask: "keep going" }; } };
+  let claimed = false;
+  const s2 = {
+    enabled: true,
+    async decide({ view }) {
+      if (!claimed) {
+        claimed = true;
+        return { done: true, stepTask: null, candidates: [], reason: "looks done" };
+      }
+      return showsText(view, "42")
+        ? { done: true, stepTask: null, candidates: [], reason: "the display shows 42" }
+        : { done: false, stepTask: null, candidates: null };
+    },
+    async confirmDone({ view }) {
+      return showsText(view, "42")
+        ? { complete: true, evidence: "42 is on screen", missing: null }
+        : { complete: false, evidence: null, missing: "the display is not 42" };
+    },
+  };
 
   const result = await run({
     driver,
     model,
     s2,
-    input: { goal: "Compute 6 x 7.", window: WINDOW, success_text: "42", max_steps: 5, execute: true },
+    input: { goal: "Compute 6 x 7.", window: WINDOW, max_steps: 6, execute: true },
   });
 
   assert.equal(result.status, "succeeded");
-  assert.equal(result.message, "success text observed");
+  assert.equal(result.message, "the display shows 42");
   assert.deepEqual(driver.clicks, ["6", "×", "7", "="]);
 });
 
@@ -1628,7 +1695,7 @@ test("loop: a pre-aborted caller signal returns cancelled with the stable result
   });
   try {
     const result = await runCua(
-      { goal: "Click the 6 button.", window: WINDOW, success_text: "6", max_steps: 1, execute: true },
+      { goal: "Click the 6 button.", window: WINDOW, max_steps: 1, execute: true },
       runtime,
       { signal: controller.signal, onEvent: (type, fields) => events.push({ type, ...fields }) },
     );

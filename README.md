@@ -75,7 +75,7 @@ DeepSeek Harness (dsh) 的完整 YAML 条目、`toolCallTimeoutMs` 和 `GW_KEY` 
 必须看新页面才能决定下一步的，在边界处切开。多调用只增加延迟，不增加可靠性。
 不要把「登录 → 搜索 → 加购 → 付款」这类跨页面、需要判断的流程或开放式目标一次交给它。
 `max_steps` 按动作数 + 1 给（典型 3–10；schema 和运行时默认值都是 100，那是上限不是预算），
-并尽量显式传 `window` 和 `success_text`（后者必须是执行后才会出现的文本）。
+并尽量显式传 `window`。完成由 System 2 对照观察判定，`execute=true` 需要 System 2 可用。
 
 ## 注意
 

@@ -223,7 +223,7 @@ function describeElement(el, view) {
   return parts.join(" ");
 }
 
-// 与 window.js 同一套判定：只列真正能操作的元素，静态文本留在环境侧给 success_text 用
+// 与 window.js 同一套判定：只列真正能操作的元素，静态文本留在环境侧给完成校验用
 function isInteractiveElement(el) {
   return isActionable(el);
 }

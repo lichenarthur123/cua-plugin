@@ -71,7 +71,7 @@ s1   → （无内部依赖）
 
 | 结果 | 触发 |
 | --- | --- |
-| `succeeded` | `success_text` 出现在 AX 元素 label 或窗口标题里（动作后立刻检查，也检查 turn 开头） |
+| `succeeded` | S2 声明 `done=true`，且 `confirmDone` 在观察里找到逐字证据 |
 | `dry_run` | `execute=false`，走到动作分发前停下 |
 | `needs_input` | busy / 低置信 / abstain / 候选被剔空 / done 校验连续 3 次不过 / 窗口没就绪 |
 | `failed` | driver/模型错误、窗口找不到、时间预算或 turn 预算耗尽 |
@@ -109,8 +109,8 @@ createRuntime(overrides = {}, deps = {})
 
 validateRunRequest(input, config)
 // goal 1–500 字；window 可省略（string ≤200 或 number→string）；
-// success_text 1–120；max_steps 整数 1–100；execute 布尔
-// → { goal, window, successText, maxSteps, execute }，非法抛 code:"invalid_request"
+// max_steps 整数 1–100；execute 布尔；success_text 已移除，带上即 invalid_request
+// → { goal, window, maxSteps, execute }，非法抛 code:"invalid_request"
 
 runCua(input, runtime, options = {})
 // = runTask(validateRunRequest(input, runtime.config), runtime, options)
@@ -150,8 +150,7 @@ blockedActions(history) // 同一动作（click/double-click/right-click/drag/sc
 
 - 开始先发 `run.start`，其中 `goal_hash` 是 goal 的 sha256 前 16 位（日志里不落原文）。
 - 每 turn 检查 `signal.aborted` 与 `deadline`（`taskTimeoutMs`），再跑 `runTurn`。
-- `execute=true` 且没有 `success_text` 且没有 S2 时直接 `needs_input / success_text_required`：
-  没有 S2 就没有别的办法确认成功。
+- `execute=true` 且没有 S2 时直接 `needs_input / s2_required`：没有 S2 就没有办法确认完成。
 - 未捕获异常按 `statusOf(code)` 转成结果，不把异常抛给 MCP 层。
 - 取消返回 `status:"cancelled"`、`reason:"cancelled"`。
 
@@ -207,14 +206,14 @@ createWindowSource({ client, config })
 | --- | --- |
 | `normalizeObservation(raw)` | driver 原始结构 → 上面的 view 形状 |
 | `lastStateOf(view)` | 从 AX 里取一句“当前状态”，用于 `last_state` 与结论 |
-| `containsText(view, needle)` | `success_text` 判定：元素 label + 窗口标题 |
+
 | `isActionable(el)` / `isTextClickable(el)` | 控件分类：角色白名单或带 AXPress 类 action；文本行是否可点 |
 | `normalizeRole(role)` | `AXButton` → `button` 之类的小写通用角色 |
 | `shrinkImage(shot, maxDimension)` | macOS 用 `sips` 缩到长边上限并转 JPEG；非 macOS 或图已够小则原样返回 |
 | 常量 | `MAX_LABEL=80`、`MAX_VALUE=120`、`CAPTURE_TTL_MS=45000`、`MAX_APPS=200`、`CLICKABLE_ROLES`、`SCROLL_SURFACE_ROLES` |
 
 两条容易踩的规则：`get_window_state` 显式传 `include_screenshot:false`（否则每轮多一张图）；
-driver 里无 token 的文本叶子（计算器显示值）会被折进 `texts`，否则 `success_text` 永远看不到它。
+driver 里无 token 的文本叶子（计算器显示值）会被折进 `texts`，否则完成校验看不到它。
 
 ### 3.5 `src/action.js` — 写动作
 
@@ -364,15 +363,16 @@ export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或�
 **错误码 → status**：`statusOf` 决定一切。`unsupported` / `no_candidates` → `unsupported`；
 `busy`、`stalled`、`low_confidence`、`ambiguous_choice`、`model_abstain`、`model_error`、
 `invalid_decision`、`window_ambiguous`、`window_not_ready`、`plan_done_unverified`、
-`success_text_required` → `needs_input`；其余 → `failed`。
+`s2_required` → `needs_input`；其余 → `failed`。
 
 ## 5. 关键设计决策
 
 - **S1 只在闭集里选**。S2 给候选，S1 选一个；候选最多 24 个，之后紧跟
   `Re-observe` / `Give up` 两项。这样 4B 模型不需要生成动作或坐标，只需要认选项。
 - **单候选不调 S1**。S2 只给 1 个可执行候选时 loop 直接执行，省一次调用；解析失败才回退。
-- **成功必须被观察到**。`success_text` 命中即成功；`done=true` 还要过 `confirmDone`：
-  模型必须逐字引用观察里的一行，loop 再核对这行在屏上、且不是输入框。
+- **成功必须被观察到**。`done=true` 要过 `confirmDone`：模型必须逐字引用观察里的一行，
+  loop 再核对这行在屏上、且不是输入框。调用方不再自带 `success_text`，避免屏幕上的巧合文本
+  被当成完成（尤其是动作开始前就已经存在的文本）。
 - **切前台/启动应用不问 S1**。这两个动作改变的是桌面层级，目标窗口画面往往不变，
   交 S1 会得到假 `fail`，所以用 driver 回执（`activated=true`）判定。
 - **stale token 不抛错**。`stale_element_token` / `capture_expired` 记进 history，

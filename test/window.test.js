@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 
 import {
   CLICKABLE_ROLES,
-  containsText,
   createWindowSource,
   lastStateOf,
   normalizeObservation,
@@ -187,13 +186,7 @@ test("window: a pressable text row is marked text-clickable, values and control 
   assert.equal(view.elements[6].textClickable, false);
 });
 
-test("window: containsText matches labels and the title", () => {
-  const view = normalizeObservation(rawState());
-  assert.equal(containsText(view, "42"), true);
-  assert.equal(containsText(view, "Calc"), true);
-  assert.equal(containsText(view, "nope"), false);
-  assert.equal(containsText(view, ""), false);
-});
+
 
 test("window: lastStateOf prefers the first static text", () => {
   const view = normalizeObservation(rawState());
@@ -233,7 +226,6 @@ test("window: text leaves under observations count as screen evidence", () => {
   );
   assert.equal(view.elements[2].role, "static text");
   assert.equal(view.elements[2].token, null);
-  assert.equal(containsText(view, "42"), true);
   assert.equal(lastStateOf(view), "Calculator · ‎7");
 });
 
@@ -459,7 +451,7 @@ test("window: AX 噪声文本不进入控件，重复文本和纯符号被过滤
   };
   const snap = await createWindowSource({ client, config: testConfig() }).listControls("11");
   assert.deepEqual(snap.controls.map((el) => el.element_index), [1, 5]);
-  // el-0/el-4 与控件同名；el-2 是纯符号；只有价格文本值得留给 success_text / last_state
+  // el-0/el-4 与控件同名；el-2 是纯符号；只有价格文本值得留给完成校验 / last_state
   assert.deepEqual(snap.texts.map((el) => el.element_index), [3]);
 });
 

@@ -67,9 +67,8 @@ export function validateRunRequest(input, config) {
   const window = typeof rawWindow === "string" ? rawWindow.trim() : "";
   if (window.length > 200) throw bad("window must be a window title, app name, or pid");
 
-  const successText = input.success_text ?? null;
-  if (successText !== null && (typeof successText !== "string" || !successText || successText.length > 120)) {
-    throw bad("success_text must be 1..120 characters");
+  if (input.success_text !== undefined) {
+    throw bad("success_text was removed: completion is verified by system 2 from the observed window");
   }
 
   const maxSteps = input.max_steps ?? config.maxSteps;
@@ -78,7 +77,7 @@ export function validateRunRequest(input, config) {
   const execute = input.execute ?? config.executeDefault;
   if (typeof execute !== "boolean") throw bad("execute must be a boolean");
 
-  return { goal, window, successText, maxSteps, execute };
+  return { goal, window, maxSteps, execute };
 }
 
 export function runCua(input, runtime, options = {}) {

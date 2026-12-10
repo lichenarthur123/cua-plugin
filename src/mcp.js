@@ -149,7 +149,8 @@ export const cuaRunTool = {
     "concurrent call returns `needs_input: busy`.\n\n" +
     "Returns {task, status, reason, process, conclusion}. Branch on status: succeeded -> send the next goal; " +
     "needs_input -> ask the user or change approach; failed/unsupported -> inspect reason, then replan or take " +
-    "over. Dry-run by default: pass execute=true for the goal you intend to perform. Cancel with " +
+    "over. Dry-run by default: pass execute=true for the goal you intend to perform; execute=true requires " +
+    "System 2, which checks the completion claim against the observation. Cancel with " +
     "notifications/cancelled; send _meta.progressToken for progress.",
   inputSchema: {
     type: "object",
@@ -166,13 +167,6 @@ export const cuaRunTool = {
         anyOf: [{ type: "string", minLength: 1, maxLength: 200 }, { type: "integer", minimum: 1 }],
         description:
           "Window title, app name, or pid (string or integer). Pass it explicitly for every goal when known. Omit only when the target app is unknown, which lets System 2 pick and launch an application. Ambiguous titles are refused.",
-      },
-      success_text: {
-        type: "string",
-        minLength: 1,
-        maxLength: 120,
-        description:
-          "Text that proves this goal is complete; it must appear only after the goal runs. Do not use a label or button already on screen (for example \"6\" on a calculator keypad), or the call can report success without acting. Prefer the end state, such as \"42\" or \"Welcome, Ada\".",
       },
       max_steps: {
         type: "integer",
@@ -336,9 +330,9 @@ export function createProtocol({
           "keeps no memory between calls. If you can list the actions before acting and nothing in them changes what " +
           "comes next, send them as one goal — form fill, calculation, fixed dialog, key sequence — and set max_steps " +
           "to actions + 1. Split only where the next step depends on newly displayed content (search results, unknown " +
-          "links), and before irreversible actions. Pass window and success_text; success_text must appear only on " +
-          "completion. Dry-run by default; execute=true to act. Send _meta.progressToken for turn progress; send " +
-          "notifications/cancelled to stop.",
+          "links), and before irreversible actions. Pass window when known. Completion is verified from the observed " +
+          "window by System 2, so execute=true requires System 2. Dry-run by default; execute=true to act. Send " +
+          "_meta.progressToken for turn progress; send notifications/cancelled to stop.",
       };
     },
     async "tools/list"() {
