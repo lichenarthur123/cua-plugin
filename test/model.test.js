@@ -56,6 +56,20 @@ test("model: target picks endpoint, model id, and keeps cua payload free of holo
   assert.equal(bodies[1].model, "holo3.1-35b-a3b");
 });
 
+test("model: GATEWAY_BASE_URL overrides the gateway and drops trailing slashes", async () => {
+  const previous = process.env.GATEWAY_BASE_URL;
+  process.env.GATEWAY_BASE_URL = "https://gateway.example.test/";
+  try {
+    const urls = [];
+    const model = createModelClient({}, { fetchImpl: fakeFetch([], urls) });
+    await model.chat({ target: "s1", messages: [{ role: "user", content: "pick" }] });
+    assert.equal(urls[0], "https://gateway.example.test/s1/v1/chat/completions");
+  } finally {
+    if (previous === undefined) delete process.env.GATEWAY_BASE_URL;
+    else process.env.GATEWAY_BASE_URL = previous;
+  }
+});
+
 test("model: an empty content reply is returned, not thrown", async () => {
   const model = createModelClient({}, { fetchImpl: fakeFetch([], [], () => ({ model: "x", choices: [{ message: { role: "assistant", content: null }, finish_reason: "length" }] })) });
   const reply = await model.chat({ target: "s1", messages: [{ role: "user", content: "pick" }] });

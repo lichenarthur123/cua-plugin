@@ -206,6 +206,9 @@ MCP 层自己读的环境变量：
 注：`CUA_PLUGIN_LOG_PATH`、`CUA_PLUGIN_EXCLUDE_APPS`、`CUA_PLUGIN_S2_THINKING` 不经过数值校验，
 其余走 `KNOBS` 表并检查区间。默认值一览见 DESIGN.md 的配置表。
 
+网关地址和 key 由 `src/model.js` 读取：`GATEWAY_BASE_URL` 在安装时配置，
+`GW_KEY` / `CUA_CLOUD_API_KEY` 提供 key（前者优先）；两者都不写入仓库。
+
 ## 7. 进程生命周期
 
 ```text

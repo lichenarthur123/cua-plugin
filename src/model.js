@@ -1,7 +1,7 @@
 // ---- 模型传输层：不理解业务，只把 messages 发给云端原始生成接口 ----
 //
 // 导出两个东西：
-//   GATEWAY                      { baseUrl, targets }，只读配置；key 来自环境变量
+//   GATEWAY                      { baseUrl, targets }，只读配置；baseUrl/key 来自环境变量
 //   createModelClient(config, deps) -> { chat }
 //
 // chat 只有一种能力：向 holo / s1 / s1mm 其中一个 endpoint POST 一次（失败按 5xx 重试）。
@@ -41,31 +41,46 @@
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ---- 云端网关（2026-12 原始生成接口） ----
-const GATEWAY_BASE_URL = "http://39.97.8.6:8080";
+// 安装时通过 GATEWAY_BASE_URL 配置网关地址；未设置时回退到内置地址。
+const DEFAULT_GATEWAY_BASE_URL = "http://39.97.8.6:8080";
 
-// 一个 key 同时用于 holo 和 cua-s1，只从环境变量读取；仓库内不保存密钥。
+function normalizeBaseUrl(value) {
+  return String(value || "").trim().replace(/\/+$/, "");
+}
+
+function resolveBaseUrl(config = {}, deps = {}) {
+  for (const value of [deps.baseUrl, config.baseUrl, process.env.GATEWAY_BASE_URL, DEFAULT_GATEWAY_BASE_URL]) {
+    const normalized = normalizeBaseUrl(value);
+    if (normalized) return normalized;
+  }
+  return "";
+}
+
+// 一个 key 同时用于 holo 和 cua-s1，只从 GW_KEY / CUA_CLOUD_API_KEY 读取；仓库内不保存密钥。
 
 // 三个 endpoint 都只做 OpenAI Chat Completions 透传；messages 由调用方组织。
-const TARGETS = {
-  holo: {
-    url: `${GATEWAY_BASE_URL}/holo/v1/chat/completions`,
-    model: "holo3.1-35b-a3b",
-    timeoutMs: 300000,
-    maxTokens: 512,
-  },
-  s1: {
-    url: `${GATEWAY_BASE_URL}/s1/v1/chat/completions`,
-    model: "cua-s1-4b-0.2",
-    timeoutMs: 60000,
-    maxTokens: 256,
-  },
-  s1mm: {
-    url: `${GATEWAY_BASE_URL}/s1/mm/v1/chat/completions`,
-    model: "cua-s1-4b-0.2",
-    timeoutMs: 60000,
-    maxTokens: 256,
-  },
-};
+function buildTargets(baseUrl) {
+  return {
+    holo: {
+      url: `${baseUrl}/holo/v1/chat/completions`,
+      model: "holo3.1-35b-a3b",
+      timeoutMs: 300000,
+      maxTokens: 512,
+    },
+    s1: {
+      url: `${baseUrl}/s1/v1/chat/completions`,
+      model: "cua-s1-4b-0.2",
+      timeoutMs: 60000,
+      maxTokens: 256,
+    },
+    s1mm: {
+      url: `${baseUrl}/s1/mm/v1/chat/completions`,
+      model: "cua-s1-4b-0.2",
+      timeoutMs: 60000,
+      maxTokens: 256,
+    },
+  };
+}
 
 const DEFAULT_ATTEMPTS = 3;
 const RETRYABLE = new Set([408, 429, 500, 502, 503, 504]);
@@ -165,11 +180,19 @@ function redactImages(value) {
   );
 }
 
-export const GATEWAY = { baseUrl: GATEWAY_BASE_URL, targets: TARGETS };
+export const GATEWAY = {
+  get baseUrl() {
+    return resolveBaseUrl();
+  },
+  get targets() {
+    return buildTargets(resolveBaseUrl());
+  },
+};
 
 export function createModelClient(config = {}, deps = {}) {
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   const wait = deps.sleep || sleep;
+  const targets = buildTargets(resolveBaseUrl(config, deps));
   const apiKey =
     deps.apiKey ||
     config.apiKey ||
@@ -187,7 +210,7 @@ export function createModelClient(config = {}, deps = {}) {
   const chat = async (input, legacyOptions = {}) => {
     const options = Array.isArray(input) ? { ...legacyOptions, messages: input } : input || {};
     const targetName = options.target || "holo";
-    const target = TARGETS[targetName];
+    const target = targets[targetName];
     if (!target) throw fail("config_invalid", `unknown model target: ${targetName}`);
     const messages = options.messages;
     if (!Array.isArray(messages) || !messages.length) throw fail("invalid_request", "messages must be a non-empty array");

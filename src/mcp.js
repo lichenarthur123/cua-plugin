@@ -10,7 +10,7 @@ const USAGE = [
   "cua-plugin: one MCP tool (cua_run) around a cloud System 2 + System 1 executor.",
   "Run src/mcp.js over stdio, or call cua_run from an MCP client.",
   "One task runs at a time per server process; cua_run is synchronous.",
-  "Gateway URL, API key and model names live at the top of src/model.js; GW_KEY overrides the key.",
+  "Set GATEWAY_BASE_URL and GW_KEY in the environment at install time; model names live in src/model.js.",
   "Environment: CUA_DRIVER_BIN, CUA_DRIVER_ARGS, CUA_PLUGIN_* tuning knobs.",
 ].join("\n");
 

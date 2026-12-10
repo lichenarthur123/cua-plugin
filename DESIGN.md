@@ -323,10 +323,12 @@ chat({ target, messages, maxTokens, temperature, topP,
 // → { content, reasoning, finishReason, usage, model, requestId, serverMs, latencyMs, attempts, json }
 // content 可能为 null，不抛错；协议解析都在调用方
 
-export const GATEWAY = { baseUrl, targets }   // 只读配置；key 来自环境变量
+export const GATEWAY = { baseUrl, targets }   // baseUrl 来自 GATEWAY_BASE_URL
 ```
 
 三个 target：`holo`（S2）、`s1`（S1 纯文本）、`s1mm`（S1 带图，最多 2 张）。
+`GATEWAY_BASE_URL` 在安装时通过环境变量设置，末尾斜杠会被去掉；未设置时回退到内置地址。
+key 从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，前者优先。
 `thinking` / `thinkingBudget` 只对 `holo` 生效。错误码：`invalid_request`（400/413/422）、
 `config_invalid`（401/403/404、未知 target）、`invalid_response`（回包不是 JSON）、
 `api_unavailable`（超时/网络/重试耗尽；仅 408/429/5xx 重试）。
@@ -384,6 +386,7 @@ export const GATEWAY = { baseUrl, targets }   // 只读配置；key 来自环境
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
+| `GATEWAY_BASE_URL` | 内置地址（兜底） | 网关地址，安装时配置；末尾斜杠自动去掉 |
 | `GW_KEY` / `CUA_CLOUD_API_KEY` | 无（必填） | 网关 key（S1、S2 共用），前者优先；仓库不保存密钥 |
 | `CUA_DRIVER_BIN` / `CUA_DRIVER_ARGS` | `cua-driver` / `mcp` | driver 启动命令 |
 | `CUA_PLUGIN_MIN_CONFIDENCE` | `0.6` | 低于则 `needs_input` |
@@ -404,8 +407,8 @@ export const GATEWAY = { baseUrl, targets }   // 只读配置；key 来自环境
 | `CUA_TRACE_MODEL` | — | `1` 时打印 S1/S2 原始请求与响应 |
 | `FORCE_COLOR` / `NO_COLOR` | — | 控制进度行颜色；stderr 非 TTY 时默认无色 |
 
-`execute` 没有环境变量默认值。网关地址和模型名写在 `src/model.js` 顶部；
-key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，**仓库内不保存密钥**。
+`execute` 没有环境变量默认值。网关地址在安装时用 `GATEWAY_BASE_URL` 配置，
+key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，模型名写在 `src/model.js`；**仓库内不保存密钥**。
 
 ## 7. 安全边界
 

@@ -19,7 +19,8 @@ dsh ──MCP stdio──▶ cua-plugin ──MCP stdio──▶ cua-driver（�
 ## 快速开始
 
 ```bash
-# 先提供网关 key（只放环境变量，不写入仓库）
+# 安装时配置网关地址和 key（只放环境变量，不写入仓库）
+export GATEWAY_BASE_URL=http://...
 export GW_KEY=...
 node src/mcp.js
 
@@ -64,6 +65,6 @@ cua 只适合短程、确定性的单步操作，**任务拆解由主 agent 负�
 ## 注意
 
 - `execute` 默认 `false`：不显式传 `execute=true` 就只做 dry-run。
-- 网关地址和模型名写在 `src/model.js` 顶部；key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，仓库里不保存任何密钥。
+- 网关地址在安装时用 `GATEWAY_BASE_URL` 配置（未设置时回退到 `src/model.js` 的内置默认），key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取；模型名写在 `src/model.js`。仓库里不保存密钥。
 - 切前台需要 cua-driver ≥ 0.73.6；更早的版本在 macOS 26 上切前台必然失败。
 - 完整配置项见 [DESIGN.md](./DESIGN.md) 第 6 节。
