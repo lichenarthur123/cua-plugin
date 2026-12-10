@@ -28,6 +28,7 @@ test("mcp: tools/list exposes exactly one tool", async () => {
   assert.equal(answer.result.tools[0].name, "cua_run");
   assert.deepEqual(answer.result.tools[0].inputSchema.required, ["goal"]);
   assert.equal(answer.result.tools[0].inputSchema.properties.execute.default, false);
+  assert.equal(answer.result.tools[0].inputSchema.properties.max_steps.default, 10);
   assert.deepEqual(answer.result.tools[0].inputSchema.properties.window.anyOf, [
     { type: "string", minLength: 1, maxLength: 200 },
     { type: "integer", minimum: 1 },

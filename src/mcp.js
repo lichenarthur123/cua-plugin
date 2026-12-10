@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,8 +11,8 @@ const USAGE = [
   "cua-plugin: one MCP tool (cua_run) around a cloud System 2 + System 1 executor.",
   "Run src/mcp.js over stdio, or call cua_run from an MCP client.",
   "One task runs at a time per server process; cua_run is synchronous.",
-  "Set GATEWAY_BASE_URL and GW_KEY in the environment at install time; model names live in src/model.js.",
-  "Environment: CUA_DRIVER_BIN, CUA_DRIVER_ARGS, CUA_PLUGIN_* tuning knobs.",
+  "Configure the gateway with node scripts/setup.mjs (writes ~/.cua-plugin/config.json), or set GATEWAY_BASE_URL and GW_KEY/CUA_CLOUD_API_KEY in the environment.",
+  "Environment also accepts CUA_PLUGIN_CONFIG (config file path), CUA_PLUGIN_GATEWAY_AUTH, CUA_DRIVER_BIN, CUA_DRIVER_ARGS, CUA_PLUGIN_* tuning knobs.",
 ].join("\n");
 
 // [环境变量名, 下限, 上限, 是否整数]；只覆盖默认值，缺省时用 index.js 的 DEFAULTS
@@ -106,7 +107,7 @@ const RUN_RESULT_SCHEMA = {
       type: "string",
       enum: RUN_STATUSES,
       description:
-        "Final run status: succeeded, dry_run, needs_input, failed, unsupported, or cancelled. Branch on it: succeeded → continue with your next step; needs_input → ask the user or replan; failed/unsupported → inspect reason, then replan or take over.",
+        "Final run status: succeeded, dry_run, needs_input, failed, unsupported, or cancelled. Branch on it: succeeded → continue with your next goal; needs_input → ask the user or replan; failed/unsupported → inspect reason, then replan or take over.",
     },
     reason: {
       type: ["string", "null"],
@@ -125,27 +126,30 @@ const RUN_RESULT_SCHEMA = {
 
 export const cuaRunTool = {
   name: "cua_run",
-  title: "Run one short computer-use step",
+  title: "Run one short computer-use goal",
   description:
-    "Execute ONE short, deterministic computer-use step on the local desktop, synchronously. You, the calling agent, own planning " +
-    "and decomposition: this tool keeps no memory between calls and will not carry a multi-step workflow forward.\n\n" +
-    "HOW TO CALL\n" +
-    "- Split the task yourself into atomic steps, each with one target window, one action, and one visible result. " +
-    "Call cua_run once per step, then read status and conclusion before choosing the next step.\n" +
-    "- Do not send a whole workflow (\"log in, search, add to cart, and pay\") or an open-ended goal. If the request " +
-    "needs several screens or decisions, do the decomposition yourself and send only the next single step.\n" +
-    "- Good goal: \"Click the button labeled Next in the Settings window.\" Bad goal: \"Set up my account.\"\n" +
-    "- Pass window explicitly whenever it is known; omitting it asks System 2 to pick and launch an app, which is " +
-    "less deterministic. Set success_text to a concrete string that becomes visible when this step succeeds. Keep " +
-    "max_steps small (1-5): 100 is a hard ceiling, not a target.\n\n" +
-    "Each turn observes the target window (app-window screenshot, accessibility tree, desktop screenshot), System 2 " +
-    "picks one instruction plus candidate elements, the cloud System 1 model chooses one candidate, cua-driver " +
-    "performs it, and the result is verified. One task runs at a time per server process: a concurrent call returns " +
-    "immediately with a conclusion starting `needs_input: busy`.\n\n" +
-    "Returns {task, status, reason, process, conclusion}: the original step, a machine-readable status and reason, " +
-    "one compact line per turn, and a one-sentence outcome. Branch on status: succeeded -> continue with your next " +
-    "step; needs_input -> ask the user or change approach; failed/unsupported -> inspect reason, then replan or take " +
-    "over. Dry-run by default: pass execute=true only for the step you intend to perform. Cancel with " +
+    "Execute ONE short computer-use goal on the local desktop, synchronously. A goal is a predictable sequence " +
+    "inside one window and may take several internal turns. You choose the goal boundary, and this tool keeps no " +
+    "memory between calls, so the boundary decides how much work one call carries.\n\n" +
+    "WHERE TO DRAW THE BOUNDARY\n" +
+    "- One goal: you can list the full action sequence from the current screen and no step changes what comes next " +
+    "(form fills, calculations, fixed dialogs, known shortcut chains). Extra calls add latency and round-trips but " +
+    "no reliability, so prefer the fewest goals.\n" +
+    "- Split: the next action depends on content that appears only after the current one (search results, a link " +
+    "with an unknown target, a page you must read before choosing). End the goal there, read status, then send the " +
+    "next goal.\n" +
+    "- Split before irreversible actions (submit, delete, pay) so the user can approve them.\n\n" +
+    "Good goal: \"Fill the signup form with name Ada and email a@b.com, then click Create.\" (one window, " +
+    "predictable). Good split: \"Open example.com and search for laptops\" -> read results -> \"Open the first " +
+    "result.\" Bad goal: \"Buy the cheapest laptop and pay\" (unknown pages, irreversible). Bad split: one goal per " +
+    "keystroke of a calculator.\n\n" +
+    "Sizing: set max_steps to the expected action count + 1 (3-10 typical), not 1. 100 is the hard ceiling.\n\n" +
+    "Each turn observes the window (screenshot + accessibility tree), System 2 plans one action, System 1 picks an " +
+    "element, cua-driver performs it, and the result is verified. One task at a time per server process: a " +
+    "concurrent call returns `needs_input: busy`.\n\n" +
+    "Returns {task, status, reason, process, conclusion}. Branch on status: succeeded -> send the next goal; " +
+    "needs_input -> ask the user or change approach; failed/unsupported -> inspect reason, then replan or take " +
+    "over. Dry-run by default: pass execute=true for the goal you intend to perform. Cancel with " +
     "notifications/cancelled; send _meta.progressToken for progress.",
   inputSchema: {
     type: "object",
@@ -156,40 +160,40 @@ export const cuaRunTool = {
         minLength: 1,
         maxLength: 500,
         description:
-          "One atomic, deterministic step to perform, not a whole workflow. State the single action and the visible result you expect (1-500 characters). Decompose multi-step work yourself and call this tool once per step.",
+          "One short goal for a single window: a predictable sequence of actions (usually 1-10) that does not require new information mid-way. Describe the actions and the end state you expect (1-500 characters). Bundle fixed sequences such as filling a form or running a calculation into one goal; split only where the next step depends on newly displayed content.",
       },
       window: {
         anyOf: [{ type: "string", minLength: 1, maxLength: 200 }, { type: "integer", minimum: 1 }],
         description:
-          "Window title, app name, or pid (string or integer). Pass it explicitly for every step when known. Omit only when the target app is unknown, which lets System 2 pick and launch an application. Ambiguous titles are refused.",
+          "Window title, app name, or pid (string or integer). Pass it explicitly for every goal when known. Omit only when the target app is unknown, which lets System 2 pick and launch an application. Ambiguous titles are refused.",
       },
       success_text: {
         type: "string",
         minLength: 1,
         maxLength: 120,
         description:
-          "Text that must be visible in the accessibility tree (element labels) or in the window title before this step reports success. Prefer a concrete marker for every step; omit only for launch/activate steps with no textual result.",
+          "Text that proves this goal is complete; it must appear only after the goal runs. Do not use a label or button already on screen (for example \"6\" on a calculator keypad), or the call can report success without acting. Prefer the end state, such as \"42\" or \"Welcome, Ada\".",
       },
       max_steps: {
         type: "integer",
         minimum: 1,
         maximum: 100,
-        default: 100,
+        default: 10,
         description:
-          "Maximum turns for this one step. Keep it small (1-5) because this tool is for short-horizon steps; 100 is the hard ceiling, not a target. One turn is observe → plan → decide → act → observe → verify.",
+          "Turn budget for this goal; one turn is one action. Set it to the expected action count + 1 (3-10 typical). 100 is the hard ceiling, not a target. If the goal needs more, stop at a decision boundary and send the next goal instead.",
       },
       execute: {
         type: "boolean",
         default: false,
         description:
-          "Actually perform the action. Default is a dry run. Set true only after you have decomposed the step and intend to execute it.",
+          "Actually perform the actions. Default is a dry run. Set true only after you have chosen the goal and intend to execute it.",
       },
     },
     required: ["goal"],
   },
   outputSchema: RUN_RESULT_SCHEMA,
   annotations: {
-    title: "Run one short computer-use step",
+    title: "Run one short computer-use goal",
     readOnlyHint: false,
     destructiveHint: true,
     idempotentHint: false,
@@ -328,11 +332,13 @@ export function createProtocol({
         capabilities: { tools: { listChanged: false } },
         serverInfo,
         instructions:
-          "You, the calling agent, own task decomposition. cua_run executes ONE short, deterministic step at a time and " +
-          "keeps no memory between calls: split the work into atomic steps, send one step per call, and check " +
-          "status/conclusion before deciding the next step. Pass window and success_text when known; keep max_steps " +
-          "small (1-5). Dry-run by default; pass execute=true to act. Send _meta.progressToken for turn progress; " +
-          "send notifications/cancelled to stop.",
+          "You draw the goal boundaries. cua_run runs ONE short, predictable goal per call (usually 1-10 actions) and " +
+          "keeps no memory between calls. If you can list the actions before acting and nothing in them changes what " +
+          "comes next, send them as one goal — form fill, calculation, fixed dialog, key sequence — and set max_steps " +
+          "to actions + 1. Split only where the next step depends on newly displayed content (search results, unknown " +
+          "links), and before irreversible actions. Pass window and success_text; success_text must appear only on " +
+          "completion. Dry-run by default; execute=true to act. Send _meta.progressToken for turn progress; send " +
+          "notifications/cancelled to stop.",
       };
     },
     async "tools/list"() {

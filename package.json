@@ -12,6 +12,8 @@
     "node": ">=20"
   },
   "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "doctor": "node scripts/doctor.mjs",
     "mcp": "node src/mcp.js",
     "test": "node --test"
   }

@@ -18,11 +18,15 @@ dsh ──MCP stdio──▶ cua-plugin(src/mcp.js) ──MCP stdio──▶ cua
 node src/mcp.js        # 不读 argv，直接跑 stdio 服务
 ```
 
-客户端侧只需要一条 stdio 启动配置；`plugin.json` 只是占位清单：
+客户端侧只需要一条 stdio 启动配置；`plugin.json` 只是占位清单。`args` 用 `src/mcp.js`
+的**绝对路径**，因为客户端的工作目录不一定是仓库：
 
 ```json
-{ "command": "node", "args": ["src/mcp.js"], "transport": "stdio" }
+{ "command": "/absolute/path/to/node", "args": ["/absolute/path/to/cua-plugin/src/mcp.js"], "transport": "stdio" }
 ```
+
+网关地址和 key 先在安装时运行 `node scripts/setup.mjs` 写入 `~/.cua-plugin/config.json`；
+没有配置时 `initialize` / `tools/list` 仍然可用，第一次 `tools/call` 返回 `config_invalid`。
 
 - 传输是**按行分隔的 JSON-RPC 2.0**：一行一个消息，空行忽略，不读 `Content-Length`。
 - 一行解析失败回 `-32700`（`id: null`），不中断进程。
@@ -48,9 +52,10 @@ node src/mcp.js        # 不读 argv，直接跑 stdio 服务
 版本协商（`negotiateVersion`）：客户端给的版本在 `2025-06-18` / `2025-03-26` / `2024-11-05`
 之内就原样回；否则回 `2024-11-05`。
 
-`initialize` 的 `instructions` 是给客户端模型的调用约定：**拆解由调用方负责**。
-`cua_run` 一次只执行一个短程、确定性的步骤，且不跨调用记忆；主 agent 必须自己把任务拆成原子步骤，
-每次只发下一步，拿到 `status` / `conclusion` 后再决定继续。其余约定：同步、一次一个任务、
+`initialize` 的 `instructions` 是给客户端模型的调用约定：**goal 边界由调用方划**。
+`cua_run` 一次执行一个短程、可预期的 goal（通常 1–10 个动作，内部按 turn 跑），且不跨调用记忆：
+能动手前列出完整动作、中间不用看新界面的，合成一个 goal；必须看新界面才能决定下一步的，在此处切开。
+拿到 `status` / `conclusion` 后再发下一个 goal。其余约定：同步、一次一个任务、
 默认 dry-run、要进度就带 `_meta.progressToken`、要取消就发 `notifications/cancelled`。
 
 ## 3. 错误码
@@ -68,32 +73,38 @@ JSON-RPC 错误，而是回一个 `isError` 的工具结果（见下一节）。
 
 ## 4. 工具契约：`cua_run`
 
-### 调用方职责：先拆解，再调 `cua_run`
+### 调用方职责：划 goal 边界，而不是按动作拆
 
-`cua_run` 只适合短程、确定性的单步操作，不是让插件替主 agent 做任务规划。主 agent 应：
+`cua_run` 执行的是一个**短程 goal**，不是单个动作。插件内部的循环会自己把 goal 拆成 turn，
+调用方只决定 goal 的边界。判定规则只有一句：
 
-1. **先自己拆解**：把用户目标拆成若干原子步骤，每步只涉及一个窗口、一个动作、一个可观察结果。
-2. **每步一次调用**：确认上一步 `status` 后再发下一步；不要把「登录 → 搜索 → 加购 → 付款」
-   或开放式目标一次传入。目标需要跨多个页面或多次判断时，拆解是主 agent 的工作。
-3. **尽量给确定性输入**：`window` 明确目标应用；`success_text` 给出成功后必须出现在屏幕上的
-   具体文本；`max_steps` 保持 1–5（100 只是硬上限，不是目标值）。
-4. **按结果分支**：`succeeded` 继续下一步；`needs_input` 询问用户或换做法；`failed` /
-   `unsupported` 读 `reason` 后重新拆解，或由主 agent 接管。
+> 能在动手前列出完整动作清单、且中间不需要看新界面 → 一个 goal；必须看结果才能决定下一步 → 在这里切开。
 
-调用之间插件不保留 history：每一步都从当前屏幕重新观察，不能依赖上一步的内部状态。
+1. **合成一个 goal**：表单填写、计算器、固定对话框、确定的快捷键序列。多调用只增加延迟和往返，
+   不增加可靠性，能一次发完就一次发完。
+2. **在决策边界切开**：搜索结果的挑选、目标未知的链接、必须先读页面再决定的下一步。
+   goal 结束在边界上，读 `status` 后再发下一个 goal。
+3. **不可逆动作单独成 goal**：提交、删除、付款，留给用户确认。
+4. **预算按动作数给**：`max_steps` = 预期动作数 + 1（典型 3–10），不是 1；省略时默认 10，
+   100 是硬上限。
+5. **按结果分支**：`succeeded` 发下一个 goal；`needs_input` 询问用户或换做法；`failed` /
+   `unsupported` 读 `reason` 后重新划边界，或由主 agent 接管。
+
+调用之间插件不保留 history：每个 goal 都从当前屏幕重新观察，不能依赖上一次调用的内部状态。
 
 ### 输入
 
 | 参数 | 类型 | 约束 | 默认 |
 | --- | --- | --- | --- |
-| `goal` | string | 1–500 字，**一个原子步骤**，必填 | — |
+| `goal` | string | 1–500 字，**一个短程 goal**（通常 1–10 个动作），必填 | — |
 | `window` | string \| integer | 标题 / 应用名 / pid；标题最长 200 字 | 省略：由 System 2 从 Apps 里挑，没开就启动 |
-| `success_text` | string | 1–120 字，须出现在 AX 元素 label 或窗口标题里才对得上 | 无 |
-| `max_steps` | integer | 1–100，**turn 数**上限；单步建议 1–5 | 100 |
+| `success_text` | string | 1–120 字，**执行后才会出现**的文本；不能是屏幕上已有的 label 或按钮 | 无 |
+| `max_steps` | integer | 1–100，**turn 数**预算；动作数 + 1，典型 3–10 | 10 |
 | `execute` | boolean | `true` 才真的动作 | `false`（dry-run） |
 
-`goal` 描述一步可验证的动作，例如「点击 Settings 窗口里标着 Next 的按钮」，而不是
-「配置好我的账户」。确定性越强，短程执行越稳。
+`goal` 描述一个可预期的动作序列和终态，例如「在 Settings 窗口把 Name 填成 Ada、Email 填成
+a@b.com，然后点 Create」，而不是「配置好我的账户」；也不要把一个表单拆成每个字段一次调用。
+只有需要读新页面才能决定下一步时，才在那里切开。
 
 `window` 是 `anyOf: [string, integer]`，客户端传数字 pid 不会被 schema 拒掉。
 `execute` 没有环境变量默认值：进程里不存在能把省略的 `execute` 变成真执行的开关，
@@ -202,12 +213,16 @@ MCP 层自己读的环境变量：
 | `CUA_PLUGIN_TASK_TIMEOUT_MS` / `CUA_PLUGIN_DECIDE_TIMEOUT_MS` / `CUA_PLUGIN_CHAT_TIMEOUT_MS` / `CUA_PLUGIN_DRIVER_TIMEOUT_MS` | 各级超时 |
 | `CUA_PLUGIN_EXCLUDE_APPS` | 逗号分隔的宿主应用；空字符串表示不排除 |
 | `CUA_PLUGIN_LOG_PATH` | 审计日志路径，`off` 关闭 |
+| `CUA_PLUGIN_CONFIG` | 配置文件路径（默认 `~/.cua-plugin/config.json`） |
+| `CUA_PLUGIN_GATEWAY_AUTH` | 网关鉴权头：`x-api-key`（默认）或 `bearer` |
 
-注：`CUA_PLUGIN_LOG_PATH`、`CUA_PLUGIN_EXCLUDE_APPS`、`CUA_PLUGIN_S2_THINKING` 不经过数值校验，
+注：`CUA_PLUGIN_LOG_PATH`、`CUA_PLUGIN_EXCLUDE_APPS`、`CUA_PLUGIN_S2_THINKING`、
+`CUA_PLUGIN_CONFIG`、`CUA_PLUGIN_GATEWAY_AUTH` 不经过数值校验，
 其余走 `KNOBS` 表并检查区间。默认值一览见 DESIGN.md 的配置表。
 
-网关地址和 key 由 `src/model.js` 读取：`GATEWAY_BASE_URL` 在安装时配置，
-`GW_KEY` / `CUA_CLOUD_API_KEY` 提供 key（前者优先）；两者都不写入仓库。
+网关地址和 key 由 `src/config.js` 读取：安装时 `scripts/setup.mjs` 向用户索取并写入
+`~/.cua-plugin/config.json`；`GATEWAY_BASE_URL` / `GW_KEY` / `CUA_CLOUD_API_KEY` 可覆盖，
+仓库里没有内置地址，也不保存密钥。
 
 ## 7. 进程生命周期
 

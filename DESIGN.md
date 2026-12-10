@@ -3,7 +3,8 @@
 ## 1. 整体架构
 
 cua-plugin 是 dsh 的 computer-use 插件：**dsh → 插件（System 2 + System 1）→ cua-driver**。
-dsh 只看到一个工具 `cua_run`，规划与执行的分工封装在插件内部。
+dsh 只看到一个工具 `cua_run`，规划与执行的分工封装在插件内部。网关地址和 key 由
+`scripts/setup.mjs` 在安装时向用户索取，`src/config.js` 负责读取与优先级。
 
 ```text
 dsh
@@ -119,7 +120,7 @@ runCua(input, runtime, options = {})
 
 ```text
 driverBin=cua-driver  driverArgs=[mcp]  executeDefault=false
-minConfidence=0.6  minMargin=0.2  maxSteps=100  maxElements=10000
+minConfidence=0.6  minMargin=0.2  maxSteps=10  maxElements=10000
 desktopMaxDimension=1280  verifyImageDimension=640
 taskTimeoutMs=600000  decideTimeoutMs=30000  chatTimeoutMs=30000  driverTimeoutMs=20000
 s2Available=true  s2Thinking=true  s2ThinkingBudget=128
@@ -323,14 +324,17 @@ chat({ target, messages, maxTokens, temperature, topP,
 // → { content, reasoning, finishReason, usage, model, requestId, serverMs, latencyMs, attempts, json }
 // content 可能为 null，不抛错；协议解析都在调用方
 
-export const GATEWAY = { baseUrl, targets }   // baseUrl 来自 GATEWAY_BASE_URL
+export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或环境变量
 ```
 
 三个 target：`holo`（S2）、`s1`（S1 纯文本）、`s1mm`（S1 带图，最多 2 张）。
-`GATEWAY_BASE_URL` 在安装时通过环境变量设置，末尾斜杠会被去掉；未设置时回退到内置地址。
-key 从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，前者优先。
+地址和 key 由 `scripts/setup.mjs` 在安装时向用户索取，写入 `~/.cua-plugin/config.json`（0600）；
+`GATEWAY_BASE_URL` / `GW_KEY` / `CUA_PLUGIN_GATEWAY_AUTH` 可覆盖，末尾斜杠会被去掉。
+**没有内置网关兜底**：两者都没有时，第一次请求返回 `config_invalid` 并提示运行 `setup.mjs`。
+`gateway.targets.<name>` 可覆盖每个 endpoint 的 `path` / `url` 与 `model`；`gateway.auth`
+支持 `x-api-key`（默认）和 `bearer`。
 `thinking` / `thinkingBudget` 只对 `holo` 生效。错误码：`invalid_request`（400/413/422）、
-`config_invalid`（401/403/404、未知 target）、`invalid_response`（回包不是 JSON）、
+`config_invalid`（401/403/404、未知 target、未配置地址）、`invalid_response`（回包不是 JSON）、
 `api_unavailable`（超时/网络/重试耗尽；仅 408/429/5xx 重试）。
 
 ### 3.9 `scripts/cua-e2e.mjs`
@@ -375,23 +379,27 @@ key 从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，前者优先。
   下一 turn 重新观察后重试，避免一次缓存失效毁掉整个任务。
 - **失败只记录，不中止**。换做法是 S2 的职责；loop 只负责把失败写进 history 并在
   `Blocked actions` 里阻止同一个动作无限重试。
-- **拆解由调用方负责**。插件只执行短程、确定性的单步任务，不跨调用记忆；主 agent 必须先把
-  目标拆成原子步骤，每次只发一步，并用 `status` / `conclusion` 决定下一步。MCP 的
-  `instructions` 和工具描述都显式写明这一点，避免把完整流程当成一个 `goal` 传入。
+- **goal 边界由调用方划**。插件执行的是短程、可预期的 goal（内部按 turn 跑），不跨调用记忆；
+  能动手前列出完整动作、中间不用看新界面的合成一个 goal，必须看新界面才能决定下一步的在此处切开；
+  调用方用 `status` / `conclusion` 决定下一个 goal。MCP 的 `instructions` 和工具描述都写明这一点，
+  避免把跨页面流程当成一个 `goal`，也避免把一个表单拆成每字段一次调用。
 - **默认 dry-run**。`execute` 必须显式 `true`；进程里没有能把省略的 `execute` 变成真执行的开关。
 
 ## 6. 配置
 
 默认值在 `src/index.js` 的 `DEFAULTS`；MCP 服务通过环境变量覆盖（校验区间见 `MCP.md` 第 6 节）。
+网关地址/key 是安装时写入 `src/config.js` 管理的配置文件，不经过 `DEFAULTS`。
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `GATEWAY_BASE_URL` | 内置地址（兜底） | 网关地址，安装时配置；末尾斜杠自动去掉 |
+| `GATEWAY_BASE_URL` | 无（setup 写入配置文件） | 网关地址；覆盖 `~/.cua-plugin/config.json` 里的值，末尾斜杠自动去掉 |
 | `GW_KEY` / `CUA_CLOUD_API_KEY` | 无（必填） | 网关 key（S1、S2 共用），前者优先；仓库不保存密钥 |
+| `CUA_PLUGIN_CONFIG` | `~/.cua-plugin/config.json` | 配置文件路径 |
+| `CUA_PLUGIN_GATEWAY_AUTH` | `x-api-key` | 鉴权头：`x-api-key` 或 `bearer` |
 | `CUA_DRIVER_BIN` / `CUA_DRIVER_ARGS` | `cua-driver` / `mcp` | driver 启动命令 |
 | `CUA_PLUGIN_MIN_CONFIDENCE` | `0.6` | 低于则 `needs_input` |
 | `CUA_PLUGIN_MIN_MARGIN` | `0.2` | top1−top2 低于则 `needs_input` |
-| `CUA_PLUGIN_MAX_STEPS` | `100` | 单次调用最多 turn 数 |
+| `CUA_PLUGIN_MAX_STEPS` | `10` | 单次调用最多 turn 数（省略 `max_steps` 时的默认预算） |
 | `CUA_PLUGIN_MAX_ELEMENTS` | `10000` | 单次 AX 遍历上限（按访问节点计，给小了会静默截断） |
 | `CUA_PLUGIN_TASK_TIMEOUT_MS` | `600000` | 整个任务的时间预算 |
 | `CUA_PLUGIN_DECIDE_TIMEOUT_MS` | `30000` | 单次 S1 决策超时 |
@@ -407,8 +415,9 @@ key 从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，前者优先。
 | `CUA_TRACE_MODEL` | — | `1` 时打印 S1/S2 原始请求与响应 |
 | `FORCE_COLOR` / `NO_COLOR` | — | 控制进度行颜色；stderr 非 TTY 时默认无色 |
 
-`execute` 没有环境变量默认值。网关地址在安装时用 `GATEWAY_BASE_URL` 配置，
-key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，模型名写在 `src/model.js`；**仓库内不保存密钥**。
+`execute` 没有环境变量默认值。网关地址和 key 在安装时由 `scripts/setup.mjs` 向用户索取并写入
+`~/.cua-plugin/config.json`（0600），环境变量可覆盖；模型名默认写在 `src/model.js`，
+可在配置文件的 `gateway.targets` 里覆盖；**仓库内不保存地址或密钥**。
 
 ## 7. 安全边界
 
@@ -417,7 +426,7 @@ key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取，模型名写在 `src/model.js
   **`is_password=true` 的控件 value 一律置空**，只保留 `password` 标记。
 - 发往 S1 的只有候选的 id/kind/bounds/文本/confidence、单步指令；
   **不发**控件 value、decide 阶段的截图、pid、元素 token。verify 额外传动作前后两张截图。
-- 坐标与截图会离开本机；桌面截图是整屏。默认网关是明文 HTTP，只在内网/可信链路使用。
+- 坐标与截图会发到用户在安装时填写的网关；仓库没有默认地址。若填写 `http://`，这些内容就是明文传输。
 - 默认 `execute=false`；提交、删除、付款一类动作应由 dsh 或用户显式授权。
 - 同一窗口同一时间只跑一个任务，避免焦点竞争。
 

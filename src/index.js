@@ -11,7 +11,7 @@ export const DEFAULTS = {
   executeDefault: false,
   minConfidence: 0.6,
   minMargin: 0.2,
-  maxSteps: 100,
+  maxSteps: 10,
   maxElements: 10000,
   desktopMaxDimension: 1280,
   verifyImageDimension: 640,

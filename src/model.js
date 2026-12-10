@@ -1,7 +1,7 @@
 // ---- 模型传输层：不理解业务，只把 messages 发给云端原始生成接口 ----
 //
 // 导出两个东西：
-//   GATEWAY                      { baseUrl, targets }，只读配置；baseUrl/key 来自环境变量
+//   GATEWAY                      { baseUrl, targets }，只读配置；baseUrl/key 来自配置文件或环境变量
 //   createModelClient(config, deps) -> { chat }
 //
 // chat 只有一种能力：向 holo / s1 / s1mm 其中一个 endpoint POST 一次（失败按 5xx 重试）。
@@ -38,48 +38,63 @@
 //     ] }],
 //   });
 
+import { loadGatewaySettings } from "./config.js";
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// ---- 云端网关（2026-12 原始生成接口） ----
-// 安装时通过 GATEWAY_BASE_URL 配置网关地址；未设置时回退到内置地址。
-const DEFAULT_GATEWAY_BASE_URL = "http://39.97.8.6:8080";
-
-function normalizeBaseUrl(value) {
-  return String(value || "").trim().replace(/\/+$/, "");
-}
-
-function resolveBaseUrl(config = {}, deps = {}) {
-  for (const value of [deps.baseUrl, config.baseUrl, process.env.GATEWAY_BASE_URL, DEFAULT_GATEWAY_BASE_URL]) {
-    const normalized = normalizeBaseUrl(value);
-    if (normalized) return normalized;
-  }
-  return "";
-}
-
-// 一个 key 同时用于 holo 和 cua-s1，只从 GW_KEY / CUA_CLOUD_API_KEY 读取；仓库内不保存密钥。
+// ---- 云端网关 ----
+// 地址和 key 由安装器写入 ~/.cua-plugin/config.json，环境变量可覆盖；没有内置兜底地址。
 
 // 三个 endpoint 都只做 OpenAI Chat Completions 透传；messages 由调用方组织。
-function buildTargets(baseUrl) {
-  return {
-    holo: {
-      url: `${baseUrl}/holo/v1/chat/completions`,
-      model: "holo3.1-35b-a3b",
-      timeoutMs: 300000,
-      maxTokens: 512,
-    },
-    s1: {
-      url: `${baseUrl}/s1/v1/chat/completions`,
-      model: "cua-s1-4b-0.2",
-      timeoutMs: 60000,
-      maxTokens: 256,
-    },
-    s1mm: {
-      url: `${baseUrl}/s1/mm/v1/chat/completions`,
-      model: "cua-s1-4b-0.2",
-      timeoutMs: 60000,
-      maxTokens: 256,
-    },
-  };
+// path/model 可在配置文件 gateway.targets.<name> 里覆盖；也可以直接给 target 一个完整 url。
+const TARGET_DEFAULTS = {
+  holo: {
+    path: "/holo/v1/chat/completions",
+    model: "holo3.1-35b-a3b",
+    timeoutMs: 300000,
+    maxTokens: 512,
+  },
+  s1: {
+    path: "/s1/v1/chat/completions",
+    model: "cua-s1-4b-0.2",
+    timeoutMs: 60000,
+    maxTokens: 256,
+  },
+  s1mm: {
+    path: "/s1/mm/v1/chat/completions",
+    model: "cua-s1-4b-0.2",
+    timeoutMs: 60000,
+    maxTokens: 256,
+  },
+};
+
+function targetUrl(baseUrl, spec) {
+  if (typeof spec.url === "string" && spec.url.trim()) return spec.url.trim();
+  if (!baseUrl) return "";
+  const suffix = typeof spec.path === "string" ? spec.path.trim() : "";
+  if (!suffix) return baseUrl;
+  return `${baseUrl}${suffix.startsWith("/") ? suffix : `/${suffix}`}`;
+}
+
+function buildTargets(baseUrl, overrides = {}) {
+  const targets = {};
+  for (const [name, defaults] of Object.entries(TARGET_DEFAULTS)) {
+    const raw = overrides && overrides[name] && typeof overrides[name] === "object" ? overrides[name] : {};
+    const spec = { ...defaults, ...raw };
+    targets[name] = {
+      url: targetUrl(baseUrl, spec),
+      model: typeof spec.model === "string" && spec.model.trim() ? spec.model.trim() : defaults.model,
+      timeoutMs: Number.isFinite(spec.timeoutMs) ? spec.timeoutMs : defaults.timeoutMs,
+      maxTokens: Number.isInteger(spec.maxTokens) ? spec.maxTokens : defaults.maxTokens,
+    };
+  }
+  return targets;
+}
+
+function authHeaders(apiKey, auth) {
+  if (!apiKey) return {};
+  if (auth === "bearer") return { Authorization: `Bearer ${apiKey}` };
+  return { "X-Api-Key": apiKey };
 }
 
 const DEFAULT_ATTEMPTS = 3;
@@ -182,24 +197,21 @@ function redactImages(value) {
 
 export const GATEWAY = {
   get baseUrl() {
-    return resolveBaseUrl();
+    return loadGatewaySettings().baseUrl;
   },
   get targets() {
-    return buildTargets(resolveBaseUrl());
+    const gateway = loadGatewaySettings();
+    return buildTargets(gateway.baseUrl, gateway.targets);
   },
 };
 
 export function createModelClient(config = {}, deps = {}) {
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   const wait = deps.sleep || sleep;
-  const targets = buildTargets(resolveBaseUrl(config, deps));
-  const apiKey =
-    deps.apiKey ||
-    config.apiKey ||
-    process.env.GW_KEY ||
-    process.env.CUA_CLOUD_API_KEY ||
-    "";
-  const headers = apiKey ? { "X-Api-Key": apiKey } : {};
+  const gateway = deps.gateway || loadGatewaySettings({ config, deps });
+  const targets = buildTargets(gateway.baseUrl, gateway.targets);
+  const apiKey = gateway.apiKey;
+  const headers = authHeaders(apiKey, gateway.auth);
   const traceOn = config.traceModel === true || process.env.CUA_TRACE_MODEL === "1";
   const traceOut = deps.trace || ((text) => process.stderr.write(text));
   const trace = (text) => {
@@ -212,6 +224,9 @@ export function createModelClient(config = {}, deps = {}) {
     const targetName = options.target || "holo";
     const target = targets[targetName];
     if (!target) throw fail("config_invalid", `unknown model target: ${targetName}`);
+    if (!target.url) {
+      throw fail("config_invalid", "gateway URL is not configured; run `node scripts/setup.mjs` or set GATEWAY_BASE_URL");
+    }
     const messages = options.messages;
     if (!Array.isArray(messages) || !messages.length) throw fail("invalid_request", "messages must be a non-empty array");
 

@@ -13,18 +13,23 @@ dsh ──MCP stdio──▶ cua-plugin ──MCP stdio──▶ cua-driver（�
 
 | 文件 | 内容 |
 | --- | --- |
+| [INSTALL.md](./INSTALL.md) | 给 agent 的安装顺序：依赖、授权、配置、自检、MCP 注册、冒烟测试 |
 | [DESIGN.md](./DESIGN.md) | 整体架构、一次调用的流程、每个文件的责任与主要接口、跨文件契约、安全边界与限制 |
 | [MCP.md](./MCP.md) | MCP stdio 服务：协议方法、`cua_run` 契约、状态与错误映射、并发/取消/进度、进程生命周期 |
 
 ## 快速开始
 
 ```bash
-# 安装时配置网关地址和 key（只放环境变量，不写入仓库）
-export GATEWAY_BASE_URL=http://...
-export GW_KEY=...
+# 安装时交互输入网关地址和 API key（写入 ~/.cua-plugin/config.json，0600）
+node scripts/setup.mjs
+
+# 自检：配置、cua-driver 版本、macOS 权限、网关连通性
+node scripts/doctor.mjs
+
+# 启动 MCP stdio 服务
 node src/mcp.js
 
-# 单元测试（210 个，零依赖，假 driver/假模型）
+# 单元测试（217 个，零依赖，假 driver/假模型）
 node --test
 
 # 手动 e2e：唯一必需输入是任务文本，用哪个应用由 System 2 决定
@@ -34,11 +39,16 @@ node scripts/cua-e2e.mjs --trace "打开商品中心页面"    # 打印 S1/S2 �
 node scripts/cua-e2e.mjs --help
 ```
 
-客户端侧只需要一条 stdio 启动配置（`plugin.json` 只是占位清单）：
+完整安装步骤（含 cua-driver 安装与授权）见 [INSTALL.md](./INSTALL.md)。
+
+客户端侧只需要一条 stdio 启动配置。`args` 必须是 `src/mcp.js` 的**绝对路径**，客户端的工作目录不一定是仓库（`plugin.json` 只是占位清单）：
 
 ```json
-{ "command": "node", "args": ["src/mcp.js"], "transport": "stdio" }
+{ "command": "/absolute/path/to/node", "args": ["/absolute/path/to/cua-plugin/src/mcp.js"], "transport": "stdio" }
 ```
+
+`node scripts/setup.mjs` 结束时会打印填好绝对路径的这一行。
+DeepSeek Harness (dsh) 的完整 YAML 条目、`toolCallTimeoutMs` 和 `GW_KEY` 环境清洗的注意项见 [INSTALL.md](./INSTALL.md) 第 5.1 节。
 
 ## 目录
 
@@ -52,19 +62,25 @@ node scripts/cua-e2e.mjs --help
 | `src/window.js` | 读环境：应用列表、AX 控件、窗口/桌面截图 |
 | `src/action.js` | driver 客户端与十二个动作方法 |
 | `src/model.js` | 云端 Chat Completions 传输层（holo / s1 / s1mm） |
+| `src/config.js` | 读取 `~/.cua-plugin/config.json`；网关地址/key 的优先级与校验 |
+| `scripts/setup.mjs` | 安装配置：交互或 `--url/--key-stdin` 写入配置文件 |
+| `scripts/doctor.mjs` | 自检：配置、驱动版本、macOS 权限、网关连通性 |
 | `scripts/cua-e2e.mjs` | 手动 e2e 入口 |
-| `test/` | 210 个单元测试，假 driver/假模型集中在 `fakes.js` |
+| `test/` | 217 个单元测试，假 driver/假模型集中在 `fakes.js` |
 
 ## 调用约定
 
-cua 只适合短程、确定性的单步操作，**任务拆解由主 agent 负责**。每次 `cua_run` 只发一个原子步骤
-（一个窗口、一个动作、一个可观察结果），拿回 `status` / `conclusion` 后再决定下一步；
-不要把「登录 → 搜索 → 加购 → 付款」这类完整流程或开放式目标一次交给它。单步建议
-`max_steps` 取 1–5，并尽量显式传 `window` 和 `success_text`。
+每次 `cua_run` 执行一个短程 goal（通常 1–10 个动作），**goal 边界由主 agent 划**：
+能动手前列出完整动作、中间不用看新界面的，合成一个 goal（表单、计算器、固定对话框）；
+必须看新页面才能决定下一步的，在边界处切开。多调用只增加延迟，不增加可靠性。
+不要把「登录 → 搜索 → 加购 → 付款」这类跨页面、需要判断的流程或开放式目标一次交给它。
+`max_steps` 按动作数 + 1 给（典型 3–10，默认 10），并尽量显式传 `window` 和 `success_text`
+（后者必须是执行后才会出现的文本）。
 
 ## 注意
 
 - `execute` 默认 `false`：不显式传 `execute=true` 就只做 dry-run。
-- 网关地址在安装时用 `GATEWAY_BASE_URL` 配置（未设置时回退到 `src/model.js` 的内置默认），key 只从 `GW_KEY` / `CUA_CLOUD_API_KEY` 读取；模型名写在 `src/model.js`。仓库里不保存密钥。
+- 网关地址和 key 在安装时由 `scripts/setup.mjs` 向用户索取，写入 `~/.cua-plugin/config.json`（0600）；环境变量 `GATEWAY_BASE_URL` / `GW_KEY` 可覆盖，仓库内不保存任何密钥。
+- 没有内置网关兜底：未配置时第一次 `cua_run` 会返回 `config_invalid`，并提示运行 `node scripts/setup.mjs`。
 - 切前台需要 cua-driver ≥ 0.73.6；更早的版本在 macOS 26 上切前台必然失败。
 - 完整配置项见 [DESIGN.md](./DESIGN.md) 第 6 节。
