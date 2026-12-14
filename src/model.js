@@ -38,7 +38,7 @@
 //     ] }],
 //   });
 
-import { loadGatewaySettings } from "./config.js";
+import { gatewayKeyHint, gatewaySetupHint, loadGatewaySettings } from "./config.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -106,10 +106,11 @@ function fail(code, message) {
   return err;
 }
 
-function statusError(status, body) {
+function statusError(status, body, hint = "") {
   const detail = String(body || "").slice(0, 300);
+  const suffix = hint ? `; ${hint}` : "";
   if (status === 400 || status === 413 || status === 422) return fail("invalid_request", `HTTP ${status}: ${detail}`);
-  if (status === 401 || status === 403) return fail("config_invalid", `HTTP ${status}: check the API key`);
+  if (status === 401 || status === 403) return fail("config_invalid", `HTTP ${status}: check the API key${suffix}`);
   if (status === 404) return fail("config_invalid", `HTTP 404: check the gateway URL and model path`);
   return fail("api_unavailable", `HTTP ${status}: ${detail}`);
 }
@@ -212,6 +213,7 @@ export function createModelClient(config = {}, deps = {}) {
   const targets = buildTargets(gateway.baseUrl, gateway.targets);
   const apiKey = gateway.apiKey;
   const headers = authHeaders(apiKey, gateway.auth);
+  const keyHint = gatewayKeyHint(gateway);
   const traceOn = config.traceModel === true || process.env.CUA_TRACE_MODEL === "1";
   const traceOut = deps.trace || ((text) => process.stderr.write(text));
   const trace = (text) => {
@@ -225,7 +227,7 @@ export function createModelClient(config = {}, deps = {}) {
     const target = targets[targetName];
     if (!target) throw fail("config_invalid", `unknown model target: ${targetName}`);
     if (!target.url) {
-      throw fail("config_invalid", "gateway URL is not configured; run `node scripts/setup.mjs` or set GATEWAY_BASE_URL");
+      throw fail("config_invalid", gatewaySetupHint(gateway));
     }
     const messages = options.messages;
     if (!Array.isArray(messages) || !messages.length) throw fail("invalid_request", "messages must be a non-empty array");
@@ -268,10 +270,10 @@ export function createModelClient(config = {}, deps = {}) {
       trace(`[${targetName} ←] attempt ${attempt + 1} HTTP ${result.status} ${Date.now() - started}ms\n${result.text || "<empty body>"}`);
       if (!result.ok) {
         if (RETRYABLE.has(result.status) && attempt < maxAttempts - 1) {
-          last = statusError(result.status, result.text);
+          last = statusError(result.status, result.text, keyHint);
           continue;
         }
-        throw statusError(result.status, result.text);
+        throw statusError(result.status, result.text, keyHint);
       }
       if (!result.json) {
         last = fail("invalid_response", "gateway response is not JSON");

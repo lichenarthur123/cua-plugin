@@ -16,6 +16,9 @@ export const DEFAULTS = {
   desktopMaxDimension: 1280,
   verifyImageDimension: 640,
   taskTimeoutMs: 600000,
+  // MCP 客户端给单次 tool call 的硬超时。>0 时任务预算取 min(taskTimeoutMs, clientTimeoutMs - 余量)，
+  // 让插件在客户端掐断之前自己返回可诊断的 client_timeout，而不是被记成 MCP_TIMEOUT。
+  clientTimeoutMs: 0,
   decideTimeoutMs: 30000,
   chatTimeoutMs: 30000,
   driverTimeoutMs: 20000,

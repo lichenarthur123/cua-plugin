@@ -287,6 +287,48 @@ test("loop: max_steps stops the run", async () => {
   assert.equal(result.steps, 2);
 });
 
+test("loop: a declared client timeout stops before the call is killed and says what to change", async () => {
+  const runtime = await createRuntime(
+    testConfig({ clientTimeoutMs: 60000, taskTimeoutMs: 600000 }),
+    { client: createCalculatorDriver(), model: createScriptedModel({ labels: [] }), s2: passiveS2() },
+  );
+  let clock = 0;
+  try {
+    const result = await runTask(
+      validateRunRequest({ goal: "Compute 6 x 7.", window: WINDOW, execute: true }, runtime.config),
+      { ...runtime, now: () => (clock++ === 0 ? 0 : 60000) },
+    );
+    assert.equal(result.status, "needs_input");
+    assert.equal(result.reason, "client_timeout");
+    assert.equal(result.turns, 0);
+    assert.match(result.message, /CUA_PLUGIN_CLIENT_TIMEOUT_MS=60000/);
+    assert.match(result.message, /toolCallTimeoutMs/);
+    assert.match(result.message, /MCP_TIMEOUT/);
+    assert.match(result.message, /split the goal/);
+  } finally {
+    runtime.close();
+  }
+});
+
+test("loop: without a client timeout the task budget still reports budget_exhausted", async () => {
+  const runtime = await createRuntime(
+    testConfig({ clientTimeoutMs: 0, taskTimeoutMs: 45000 }),
+    { client: createCalculatorDriver(), model: createScriptedModel({ labels: [] }), s2: passiveS2() },
+  );
+  let clock = 0;
+  try {
+    const result = await runTask(
+      validateRunRequest({ goal: "Compute 6 x 7.", window: WINDOW, execute: true }, runtime.config),
+      { ...runtime, now: () => (clock++ === 0 ? 0 : 100000) },
+    );
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "budget_exhausted");
+    assert.equal(result.message, "task time budget exhausted");
+  } finally {
+    runtime.close();
+  }
+});
+
 test("loop: a stale token is retried once with a fresh observation", async () => {
   const driver = createCalculatorDriver({ failClicks: 1 });
   const model = createScriptedModel({ labels: ["6", "6", "×", "7", "="] });

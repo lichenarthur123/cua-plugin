@@ -103,6 +103,35 @@ function checkConfig(file) {
   return { status: "pass", detail: `${showPath(file)}（${gateway.baseUrl}）` };
 }
 
+// 网关配置的来源检查：dsh 会清洗 GW_KEY 一类的环境变量，所以“当前 shell 能用”不等于
+// “接入 dsh 后还能用”。这里把最终生效的来源直接摆出来。
+function checkGatewaySources(settings) {
+  const sources = settings.sources || {};
+  const scrub = /KEY|PASSWORD|SECRET|TOKEN/i;
+  if (!settings.baseUrl) {
+    return {
+      status: "fail",
+      detail: "没有配置网关地址",
+      fix: "运行 node scripts/setup.mjs 写入配置文件；DeepSeek Harness 会清洗 GW_KEY/CUA_CLOUD_API_KEY，不要只依赖环境变量",
+    };
+  }
+  if (!settings.apiKey) {
+    return {
+      status: "warn",
+      detail: `地址来自 ${sources.baseUrl}，但没有 API key（配置文件：${settings.file || "未启用"}）`,
+      fix: "把 key 写进配置文件，或在 dsh 条目的 env 块里显式设置；dsh 会清洗 GW_KEY 和 CUA_CLOUD_API_KEY",
+    };
+  }
+  if (scrub.test(sources.apiKey || "")) {
+    return {
+      status: "warn",
+      detail: `key 来自 ${sources.apiKey}；dsh 会丢弃匹配 /KEY|PASSWORD|SECRET|TOKEN/i 的子进程环境变量，接 dsh 时传不进去`,
+      fix: "改用 ~/.cua-plugin/config.json，或在 dsh 条目的 env 块里显式设置 GW_KEY",
+    };
+  }
+  return { status: "pass", detail: `地址 ← ${sources.baseUrl}；key ← ${sources.apiKey}；鉴权 ← ${sources.auth}` };
+}
+
 function checkDriver() {
   const bin = driverPath();
   let output;
@@ -149,7 +178,11 @@ function checkPermissions() {
 
 async function checkGateway(settings) {
   if (!settings.baseUrl) {
-    return { status: "fail", detail: "没有配置网关地址", fix: "运行 node scripts/setup.mjs" };
+    return {
+      status: "fail",
+      detail: "没有配置网关地址",
+      fix: "运行 node scripts/setup.mjs；dsh 里只设环境变量不够，GW_KEY 会被清洗",
+    };
   }
   const model = createModelClient({}, { gateway: settings });
   const checks = [
@@ -197,6 +230,7 @@ async function main() {
   let settings = null;
   try {
     settings = loadGatewaySettings({ deps: { configFile: file } });
+    results.push(["网关来源", checkGatewaySources(settings)]);
   } catch (err) {
     results.push(["网关配置", { status: "fail", detail: err.message, fix: "运行 node scripts/setup.mjs" }]);
   }

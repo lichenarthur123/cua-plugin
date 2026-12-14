@@ -28,6 +28,18 @@ node src/mcp.js        # 不读 argv，直接跑 stdio 服务
 网关地址和 key 先在安装时运行 `node scripts/setup.mjs` 写入 `~/.cua-plugin/config.json`；
 没有配置时 `initialize` / `tools/list` 仍然可用，第一次 `tools/call` 返回 `config_invalid`。
 
+启动时服务会在 **stderr** 写一份自检（stdout 只走 JSON-RPC）：
+
+```text
+cua-plugin: gateway config: file /Users/you/.cua-plugin/config.json; baseUrl file:/Users/you/.cua-plugin/config.json; apiKey env:GW_KEY; auth x-api-key
+cua-plugin: API key comes from env:GW_KEY; DeepSeek Harness (dsh) strips subprocess environment variables matching /KEY|PASSWORD|SECRET|TOKEN/i, ...
+cua-plugin: timeouts: task budget 600000 ms, no client timeout declared; ...
+cua-plugin: tool name: cua_run (dsh shows it as mcp__<serverName>__cua_run, e.g. mcp__cua__cua_run)
+```
+
+只报来源（`file:<path>` / `env:<NAME>` / `default`）和路径，不打印 key 的值。
+配置坏了时自检先报 `config_invalid`，第一次 `tools/call` 再返回同一个错误。
+
 - 传输是**按行分隔的 JSON-RPC 2.0**：一行一个消息，空行忽略，不读 `Content-Length`。
 - 一行解析失败回 `-32700`（`id: null`），不中断进程。
 - 服务端写出的每条消息都是一行完整 JSON；`writeLine` 等 `drain`，并对 `error` / `close` 立即收尾，
@@ -43,7 +55,7 @@ node src/mcp.js        # 不读 argv，直接跑 stdio 服务
 | --- | --- |
 | `initialize` | 协商 `protocolVersion`，声明 `capabilities.tools.listChanged=false`，返回 `serverInfo` 与 `instructions` |
 | `tools/list` | 恒定返回 `{ tools: [cua_run] }`，没有动态工具 |
-| `tools/call` | 只接受 `cua_run`；同步执行，返回五字段结构化结果 |
+| `tools/call` | 接受 `cua_run`，也接受以 `__cua_run` 结尾的命名空间名（如 `mcp__cua__cua_run`）；同步执行，返回五字段结构化结果 |
 | `ping` | 返回 `{}` |
 | `notifications/initialized` 等通知 | 忽略，不发响应 |
 | `notifications/cancelled` | 按下 `params.requestId`（或 `request_id`）中断对应的 `tools/call` |
@@ -73,6 +85,14 @@ JSON-RPC 错误，而是回一个 `isError` 的工具结果（见下一节）。
 
 ## 4. 工具契约：`cua_run`
 
+### 工具名与客户端前缀
+
+协议层注册名是 `cua_run`。客户端会自己加命名空间：DeepSeek Harness 用
+`mcp__<serverName>__cua_run`，默认 `serverName: cua` 时就是 `mcp__cua__cua_run`；改
+`serverName` 前缀跟着变。插件对 `tools/call` 的 `name` 只要求精确等于 `cua_run` 或以
+`__cua_run` 结尾，所以客户端把带前缀的名字原样转发回来也能用。其他名字返回
+`invalid_request`，消息里写明实际工具名和 dsh 的命名规则。
+
 ### 调用方职责：划 goal 边界，而不是按动作拆
 
 `cua_run` 执行的是一个**短程 goal**，不是单个动作。插件内部的循环会自己把 goal 拆成 turn，
@@ -91,6 +111,19 @@ JSON-RPC 错误，而是回一个 `isError` 的工具结果（见下一节）。
    `unsupported` 读 `reason` 后重新划边界，或由主 agent 接管。
 
 调用之间插件不保留 history：每个 goal 都从当前屏幕重新观察，不能依赖上一次调用的内部状态。
+
+### 时间预算与客户端超时
+
+- 默认任务预算 `CUA_PLUGIN_TASK_TIMEOUT_MS=600000`（10 分钟）。
+- 客户端通常另有单次 tool call 的硬超时；DeepSeek Harness 的 `toolCallTimeoutMs` 默认 60000。
+- `CUA_PLUGIN_CLIENT_TIMEOUT_MS`（默认 `0` = 不启用）告诉插件“客户端大约多久后会掐断”。
+  启用后实际任务预算 = `min(CUA_PLUGIN_TASK_TIMEOUT_MS, CUA_PLUGIN_CLIENT_TIMEOUT_MS - 余量)`，
+  余量 = `min(5000, max(500, 10%))`。到点时插件主动返回
+  `status: "needs_input"`、`reason: "client_timeout"`，`conclusion` 带已完成的 turn 数和
+  “调大 toolCallTimeoutMs 或拆小 goal”的建议；`isError` 为 `false`，调用方可以重划 goal 再来。
+- 不启用时插件不知道客户端的时限；超时由客户端直接掐断，只能看到客户端自己的
+  `MCP_TIMEOUT`，插件没有机会写回进度。
+- 单次模型 / driver 调用的超时都被剩余预算截断（`loop.js` 的 `budget()` 用同一个 deadline）。
 
 ### 输入
 
@@ -158,7 +191,7 @@ cancelled: cancelled — task cancelled by the client
 - `unsupported`：`unsupported`、`no_candidates`
 - `needs_input`：`busy`、`stalled`、`low_confidence`、`ambiguous_choice`、`model_abstain`、
   `model_error`、`invalid_decision`、`window_ambiguous`、`window_not_ready`、
-  `plan_done_unverified`、`s2_required`
+  `plan_done_unverified`、`s2_required`、`client_timeout`
 - `failed`：其余（`driver_error`、`driver_refused`、`api_unavailable`、`config_invalid`、
   `invalid_request`、`window_not_found`、`budget_exhausted`、`capture_expired` 等）
 
@@ -212,6 +245,7 @@ MCP 层自己读的环境变量：
 | `CUA_PLUGIN_DESKTOP_MAX_DIM` / `CUA_PLUGIN_VERIFY_IMAGE_DIM` | 截图尺寸 |
 | `CUA_PLUGIN_S2_THINKING`（`1`/`true`/`yes`）/ `CUA_PLUGIN_S2_THINKING_BUDGET` | S2 思考开关与预算 |
 | `CUA_PLUGIN_TASK_TIMEOUT_MS` / `CUA_PLUGIN_DECIDE_TIMEOUT_MS` / `CUA_PLUGIN_CHAT_TIMEOUT_MS` / `CUA_PLUGIN_DRIVER_TIMEOUT_MS` | 各级超时 |
+| `CUA_PLUGIN_CLIENT_TIMEOUT_MS` | MCP 客户端单次 tool call 的硬超时；`0`/省略表示不设，启用后在到点前返回 `client_timeout` |
 | `CUA_PLUGIN_EXCLUDE_APPS` | 逗号分隔的宿主应用；空字符串表示不排除 |
 | `CUA_PLUGIN_LOG_PATH` | 审计日志路径，`off` 关闭 |
 | `CUA_PLUGIN_CONFIG` | 配置文件路径（默认 `~/.cua-plugin/config.json`） |
@@ -224,6 +258,20 @@ MCP 层自己读的环境变量：
 网关地址和 key 由 `src/config.js` 读取：安装时 `scripts/setup.mjs` 向用户索取并写入
 `~/.cua-plugin/config.json`；`GATEWAY_BASE_URL` / `GW_KEY` / `CUA_CLOUD_API_KEY` 可覆盖，
 仓库里没有内置地址，也不保存密钥。
+
+配置读取有意宽容：
+
+- 默认路径 `~/.cua-plugin/config.json`，可用 `CUA_PLUGIN_CONFIG` 改，`~` 会展开；允许 UTF-8 BOM。
+- 标准形状是 `{ "gateway": { "baseUrl", "apiKey", "auth", "targets" } }`；没有 `gateway`
+  包装时把同样的键写在顶层也可以。
+- 字段别名：`baseUrl` / `base_url` / `baseURL` / `url`，`apiKey` / `api_key` / `key`，
+  `auth` / `authMode` / `auth_mode`。`gateway` 声明了却不是对象时报 `config_invalid`。
+- 优先级：显式 deps > 运行时 config > 环境变量 > 配置文件。`loadGatewaySettings()` 的
+  返回值带 `sources`（`env:GATEWAY_BASE_URL`、`file:<path>`、`default` 等），启动自检和
+  错误信息都用它说明“实际是谁生效”。
+- 缺少地址时的错误会列出检查过的文件、`GATEWAY_BASE_URL` 状态和 `setup.mjs` 命令；
+  有地址但没 key 且网关回 401/403 时，错误会补一句 “no API key reached the plugin”，
+  并说明 dsh 清洗 `/KEY|PASSWORD|SECRET|TOKEN/i` 的行为。
 
 ## 7. 进程生命周期
 
@@ -243,8 +291,10 @@ SIGINT / SIGTERM / stdin close / stdout error
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `test/mcp.test.js` | 协议方法、版本协商、工具 schema、状态/错误映射、进度、取消、闸门、`formatRunResult` 截断、继承属性方法名、runtime 启动失败 |
+| `test/mcp.test.js` | 协议方法、版本协商、工具 schema、状态/错误映射、进度、取消、闸门、`formatRunResult` 截断、继承属性方法名、runtime 启动失败、命名空间工具名、启动自检、`CUA_PLUGIN_CLIENT_TIMEOUT_MS` 校验 |
 | `test/mcp-stdio.test.js` | 真起一个子进程，按行喂 JSON：握手与真实调用、取消、dry-run 全链路、输出流报错不挂死 |
+| `test/config.test.js` | 配置文件形状/别名/BOM、优先级与 `sources`、缺失地址与 401 的可操作错误 |
+| `test/loop.test.js` | turn 编排、终止判定、`client_timeout` 与 `budget_exhausted` 的区分 |
 
 跑法：
 

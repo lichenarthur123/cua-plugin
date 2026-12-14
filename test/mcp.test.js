@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
-import { createProtocol, createRunGate, createServer, cuaRunTool, formatRunResult } from "../src/mcp.js";
+import { createProtocol, createRunGate, createServer, cuaRunTool, formatRunResult, startupNotes } from "../src/mcp.js";
+
+function tempConfig(content) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cua-plugin-mcp-"));
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(file, JSON.stringify(content));
+  return file;
+}
 
 const DRY = { status: "dry_run", steps: 0, turns: 1, reason: null, decision: { label: "6" } };
 
@@ -42,6 +52,54 @@ test("mcp: tools/list exposes exactly one tool", async () => {
     "unsupported",
     "cancelled",
   ]);
+  assert.match(answer.result.tools[0].description, /mcp__cua__cua_run/);
+  assert.match(answer.result.tools[0].description, /toolCallTimeoutMs/);
+  assert.match(answer.result.tools[0].description, /CUA_PLUGIN_CLIENT_TIMEOUT_MS/);
+});
+
+test("mcp: a namespaced tool name from the client is accepted", async () => {
+  const protocol = createProtocol({ run: async () => DRY });
+  const answer = await protocol.handle({
+    jsonrpc: "2.0",
+    id: 31,
+    method: "tools/call",
+    params: { name: "mcp__cua__cua_run", arguments: { goal: "g", window: "Calculator" } },
+  });
+  assert.equal(answer.result.isError, false);
+  assert.equal(answer.result.structuredContent.status, "dry_run");
+});
+
+test("mcp: startup notes report config sources and the client-timeout setup without leaking the key", () => {
+  const secret = "sk-live-do-not-print";
+  const file = tempConfig({
+    gateway: { baseUrl: "https://gw.example.test", apiKey: secret, auth: "bearer" },
+  });
+  const text = startupNotes({ CUA_PLUGIN_CONFIG: file, CUA_PLUGIN_LOG_PATH: "off" }).join("\n");
+  assert.match(text, /gateway config: file /);
+  assert.ok(text.includes(file));
+  assert.match(text, new RegExp(`baseUrl file:${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(text, /apiKey file:/);
+  assert.match(text, /auth bearer/);
+  assert.doesNotMatch(text, new RegExp(secret));
+  assert.match(text, /timeouts: task budget 600000 ms/);
+  assert.match(text, /CUA_PLUGIN_CLIENT_TIMEOUT_MS/);
+  assert.match(text, /tool name: cua_run/);
+  assert.match(text, /mcp__cua__cua_run/);
+});
+
+test("mcp: startup notes warn that an env-only key will be stripped by dsh", () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "cua-plugin-mcp-")), "absent.json");
+  const text = startupNotes({
+    CUA_PLUGIN_CONFIG: file,
+    GATEWAY_BASE_URL: "https://gw.example.test",
+    GW_KEY: "sk-live-env-secret",
+    CUA_PLUGIN_CLIENT_TIMEOUT_MS: "590000",
+  }).join("\n");
+  assert.match(text, /apiKey env:GW_KEY/);
+  assert.match(text, /DeepSeek Harness \(dsh\) strips subprocess environment variables/);
+  assert.doesNotMatch(text, /sk-live-env-secret/);
+  assert.match(text, /client 590000 ms/);
+  assert.match(text, /returns needs_input\/client_timeout/);
 });
 
 test("mcp: tools/call returns structured content", async () => {
@@ -79,13 +137,11 @@ test("mcp: unknown tools and failing runs are tool errors, not protocol errors",
     params: { name: "nope", arguments: {} },
   });
   assert.equal(unknown.result.isError, true);
-  assert.deepEqual(unknown.result.structuredContent, {
-    task: "",
-    status: "failed",
-    reason: "invalid_request",
-    process: [],
-    conclusion: "failed: invalid_request — unknown tool: nope",
-  });
+  assert.equal(unknown.result.structuredContent.status, "failed");
+  assert.equal(unknown.result.structuredContent.reason, "invalid_request");
+  assert.deepEqual(unknown.result.structuredContent.process, []);
+  assert.match(unknown.result.structuredContent.conclusion, /^failed: invalid_request — unknown tool: nope; this server exposes "cua_run"/);
+  assert.match(unknown.result.structuredContent.conclusion, /mcp__<serverName>__cua_run/);
 
   const failed = await protocol.handle({
     jsonrpc: "2.0",
@@ -349,4 +405,29 @@ test("mcp: CUA_PLUGIN_EXECUTE_DEFAULT no longer changes the MCP default", async 
   assert.equal(server.config.executeDefault, undefined);
   assert.equal(cuaRunTool.inputSchema.properties.execute.default, false);
   await server.close();
+});
+
+test("mcp: CUA_PLUGIN_CLIENT_TIMEOUT_MS is validated and lands in the runtime config", async () => {
+  const server = createServer({
+    env: { CUA_PLUGIN_CLIENT_TIMEOUT_MS: "nope", CUA_PLUGIN_LOG_PATH: "off" },
+  });
+  assert.equal(server.configError.code, "config_invalid");
+  assert.match(server.configError.message, /CUA_PLUGIN_CLIENT_TIMEOUT_MS must be a number in \[1000, 3600000\]/);
+  const call = await server.protocol.handle({
+    jsonrpc: "2.0",
+    id: 40,
+    method: "tools/call",
+    params: { name: cuaRunTool.name, arguments: { goal: "g" } },
+  });
+  assert.equal(call.result.isError, true);
+  assert.equal(call.result.structuredContent.reason, "config_invalid");
+  assert.match(call.result.structuredContent.conclusion, /CUA_PLUGIN_CLIENT_TIMEOUT_MS/);
+  await server.close();
+
+  const valid = createServer({
+    env: { CUA_PLUGIN_CLIENT_TIMEOUT_MS: "590000", CUA_PLUGIN_LOG_PATH: "off" },
+  });
+  assert.equal(valid.configError, null);
+  assert.equal(valid.config.clientTimeoutMs, 590000);
+  await valid.close();
 });

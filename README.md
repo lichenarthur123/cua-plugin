@@ -29,7 +29,7 @@ node scripts/doctor.mjs
 # 启动 MCP stdio 服务
 node src/mcp.js
 
-# 单元测试（217 个，零依赖，假 driver/假模型）
+# 单元测试（227 个，零依赖，假 driver/假模型）
 node --test
 
 # 手动 e2e：唯一必需输入是任务文本，用哪个应用由 System 2 决定
@@ -66,7 +66,7 @@ DeepSeek Harness (dsh) 的完整 YAML 条目、`toolCallTimeoutMs` 和 `GW_KEY` 
 | `scripts/setup.mjs` | 安装配置：交互或 `--url/--key-stdin` 写入配置文件 |
 | `scripts/doctor.mjs` | 自检：配置、驱动版本、macOS 权限、网关连通性 |
 | `scripts/cua-e2e.mjs` | 手动 e2e 入口 |
-| `test/` | 217 个单元测试，假 driver/假模型集中在 `fakes.js` |
+| `test/` | 227 个单元测试，假 driver/假模型集中在 `fakes.js` |
 
 ## 调用约定
 
@@ -81,6 +81,7 @@ DeepSeek Harness (dsh) 的完整 YAML 条目、`toolCallTimeoutMs` 和 `GW_KEY` 
 
 - `execute` 默认 `false`：不显式传 `execute=true` 就只做 dry-run。
 - 网关地址和 key 在安装时由 `scripts/setup.mjs` 向用户索取，写入 `~/.cua-plugin/config.json`（0600）；环境变量 `GATEWAY_BASE_URL` / `GW_KEY` 可覆盖，仓库内不保存任何密钥。
-- 没有内置网关兜底：未配置时第一次 `cua_run` 会返回 `config_invalid`，并提示运行 `node scripts/setup.mjs`。
+- 没有内置网关兜底：未配置时第一次 `cua_run` 会返回 `config_invalid`，错误里列出检查过的文件、环境变量状态和 `setup.mjs` 命令；启动时 stderr 会打印实际生效的配置来源。
+- 接入 dsh：`toolCallTimeoutMs`（默认 60 秒）必须大于 `CUA_PLUGIN_CLIENT_TIMEOUT_MS`，后者再大于任务预算；dsh 会清洗 `GW_KEY`，工具名是 `mcp__cua__cua_run`。完整条目见 [INSTALL.md](./INSTALL.md) 第 5.1 节。
 - 切前台需要 cua-driver ≥ 0.73.6；更早的版本在 macOS 26 上切前台必然失败。
 - 完整配置项见 [DESIGN.md](./DESIGN.md) 第 6 节。

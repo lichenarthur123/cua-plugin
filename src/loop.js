@@ -13,6 +13,7 @@ const NEEDS_INPUT = new Set([
   "plan_done_unverified",
   "stalled",
   "busy",
+  "client_timeout",
 ]);
 const ELEMENT_VERBS = new Set(["click", "double_click", "right_click", "type", "set_value", "drag"]);
 const FAILED = new Set([
@@ -38,6 +39,28 @@ function fail(code, message) {
   const err = new Error(message);
   err.code = code;
   return err;
+}
+
+// 客户端单次调用超时（CUA_PLUGIN_CLIENT_TIMEOUT_MS）留一点余量：结果要抢在客户端 abort 之前写回。
+const CLIENT_TIMEOUT_RESERVE_MAX = 5000;
+const CLIENT_TIMEOUT_RESERVE_MIN = 500;
+
+// 实际任务预算：没声明客户端超时时等于 taskTimeoutMs；声明了就在它之前主动收尾。
+export function taskBudget(config = {}) {
+  const taskTimeoutMs = Number.isFinite(config.taskTimeoutMs) ? config.taskTimeoutMs : 600000;
+  const declared = Number.isFinite(config.clientTimeoutMs) && config.clientTimeoutMs > 0 ? config.clientTimeoutMs : 0;
+  if (!declared) return { budgetMs: taskTimeoutMs, source: "task", clientTimeoutMs: 0, taskTimeoutMs };
+  const reserve = Math.min(
+    CLIENT_TIMEOUT_RESERVE_MAX,
+    Math.max(CLIENT_TIMEOUT_RESERVE_MIN, Math.round(declared * 0.1)),
+  );
+  const budgetMs = Math.min(taskTimeoutMs, Math.max(1000, declared - reserve));
+  return {
+    budgetMs,
+    source: budgetMs < taskTimeoutMs ? "client" : "task",
+    clientTimeoutMs: declared,
+    taskTimeoutMs,
+  };
 }
 
 function codeOf(err) {
@@ -270,7 +293,7 @@ export async function runTask(request, env, options = {}) {
   try {
     for (ctx.turn = 1; ctx.turn <= request.maxSteps; ctx.turn++) {
       if (ctx.signal && ctx.signal.aborted) return ctx.cancelled();
-      if (ctx.now() >= ctx.deadline) return ctx.failed("budget_exhausted", "task time budget exhausted");
+      if (ctx.now() >= ctx.deadline) return ctx.outOfTime();
       const stop = await runTurn(ctx);
       if (stop) return stop;
     }
@@ -279,6 +302,8 @@ export async function runTask(request, env, options = {}) {
     if (ctx.signal && ctx.signal.aborted) return ctx.cancelled();
     const code = codeOf(err);
     ctx.event("run.error", { code, message: err && err.message });
+    // 单次模型/driver 调用的超时也受 deadline 约束：到点了就按预算原因报告，不要伪装成网络错误
+    if (ctx.now() >= ctx.deadline) return ctx.outOfTime();
     return ctx.finish(statusOf(code), {
       reason: code,
       message: err && err.message ? err.message : String(err),
@@ -367,13 +392,15 @@ function createContext(request, env, options = {}) {
   const excludedApps = new Set(
     (Array.isArray(env.config.excludeApps) ? env.config.excludeApps : []).map((name) => String(name).toLowerCase()),
   );
+  const timeBudget = taskBudget(env.config);
   const ctx = {
     request,
     env,
     config: env.config,
     now,
     started,
-    deadline: started + env.config.taskTimeoutMs,
+    deadline: started + timeBudget.budgetMs,
+    budget: timeBudget,
     windowSource: env.window,
     action: env.action,
     s1: env.s1,
@@ -494,6 +521,19 @@ function createContext(request, env, options = {}) {
       summary: summarize(ctx.labels),
       last_state: ctx.view ? lastStateOf(ctx.view) : null,
     });
+
+  // 到时间上限：客户端超时说明还能重划 goal 再来；任务预算用完就是失败。
+  ctx.outOfTime = () => {
+    if (ctx.budget.source !== "client") return ctx.failed("budget_exhausted", "task time budget exhausted");
+    const elapsed = ctx.now() - started;
+    return ctx.needsInput(
+      "client_timeout",
+      `stopped after ${elapsed} ms to answer before the client's per-call timeout ` +
+        `(CUA_PLUGIN_CLIENT_TIMEOUT_MS=${ctx.budget.clientTimeoutMs}); ${ctx.turns} turns ran. ` +
+        `Raise toolCallTimeoutMs (DeepSeek Harness) above ${ctx.budget.taskTimeoutMs} or split the goal; ` +
+        "MCP_TIMEOUT means the client killed the call before this result could be sent.",
+    );
+  };
 
   ctx.record = (step, action, assert) => {
     const entry = { turn: ctx.turn, step, action, assert };

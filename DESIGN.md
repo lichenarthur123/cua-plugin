@@ -73,7 +73,7 @@ s1   → （无内部依赖）
 | --- | --- |
 | `succeeded` | S2 声明 `done=true`，且 `confirmDone` 在观察里找到逐字证据 |
 | `dry_run` | `execute=false`，走到动作分发前停下 |
-| `needs_input` | busy / 低置信 / abstain / 候选被剔空 / done 校验连续 3 次不过 / 窗口没就绪 |
+| `needs_input` | busy / 低置信 / abstain / 候选被剔空 / done 校验连续 3 次不过 / 窗口没就绪 / 客户端超时前主动收尾（`client_timeout`） |
 | `failed` | driver/模型错误、窗口找不到、时间预算或 turn 预算耗尽 |
 | `unsupported` | 没有可点候选等能力之外的请求 |
 | `cancelled` | 外部 signal 中止 |
@@ -149,7 +149,12 @@ blockedActions(history) // 同一动作（click/double-click/right-click/drag/sc
 `runTask` 的行为要点：
 
 - 开始先发 `run.start`，其中 `goal_hash` 是 goal 的 sha256 前 16 位（日志里不落原文）。
-- 每 turn 检查 `signal.aborted` 与 `deadline`（`taskTimeoutMs`），再跑 `runTurn`。
+- 每 turn 检查 `signal.aborted` 与 `deadline`：`deadline = taskBudget(config)`，即
+  `taskTimeoutMs`，或声明了 `clientTimeoutMs` 时更小的 `clientTimeoutMs - 余量`，
+  再跑 `runTurn`。
+- 到 deadline 时按预算来源收尾：`clientTimeoutMs` 生效返回
+  `needs_input / client_timeout`（附 turn 数与“调大客户端超时或拆小 goal”的建议）；
+  否则返回 `failed / budget_exhausted`。单次模型 / driver 调用超时也走同一个 deadline。
 - `execute=true` 且没有 S2 时直接 `needs_input / s2_required`：没有 S2 就没有办法确认完成。
 - 未捕获异常按 `statusOf(code)` 转成结果，不把异常抛给 MCP 层。
 - 取消返回 `status:"cancelled"`、`reason:"cancelled"`。
@@ -331,7 +336,10 @@ export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或�
 `GATEWAY_BASE_URL` / `GW_KEY` / `CUA_PLUGIN_GATEWAY_AUTH` 可覆盖，末尾斜杠会被去掉。
 **没有内置网关兜底**：两者都没有时，第一次请求返回 `config_invalid` 并提示运行 `setup.mjs`。
 `gateway.targets.<name>` 可覆盖每个 endpoint 的 `path` / `url` 与 `model`；`gateway.auth`
-支持 `x-api-key`（默认）和 `bearer`。
+支持 `x-api-key`（默认）和 `bearer`。配置文件也接受平铺在顶层的同名字段，以及
+`base_url` / `baseURL` / `url`、`api_key` / `key`、`authMode` 这些别名；
+`loadGatewaySettings()` 返回 `sources`，标明地址、key、鉴权分别来自
+`env:<NAME>`、`file:<path>` 还是 `default`，启动自检与错误文案直接引用它。
 `thinking` / `thinkingBudget` 只对 `holo` 生效。错误码：`invalid_request`（400/413/422）、
 `config_invalid`（401/403/404、未知 target、未配置地址）、`invalid_response`（回包不是 JSON）、
 `api_unavailable`（超时/网络/重试耗尽；仅 408/429/5xx 重试）。
@@ -363,7 +371,7 @@ export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或�
 **错误码 → status**：`statusOf` 决定一切。`unsupported` / `no_candidates` → `unsupported`；
 `busy`、`stalled`、`low_confidence`、`ambiguous_choice`、`model_abstain`、`model_error`、
 `invalid_decision`、`window_ambiguous`、`window_not_ready`、`plan_done_unverified`、
-`s2_required` → `needs_input`；其余 → `failed`。
+`s2_required`、`client_timeout` → `needs_input`；其余 → `failed`。
 
 ## 5. 关键设计决策
 
@@ -393,7 +401,7 @@ export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或�
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `GATEWAY_BASE_URL` | 无（setup 写入配置文件） | 网关地址；覆盖 `~/.cua-plugin/config.json` 里的值，末尾斜杠自动去掉 |
-| `GW_KEY` / `CUA_CLOUD_API_KEY` | 无（必填） | 网关 key（S1、S2 共用），前者优先；仓库不保存密钥 |
+| `GW_KEY` / `CUA_CLOUD_API_KEY` | 无（必填） | 网关 key（S1、S2 共用），前者优先；仓库不保存密钥。dsh 会清洗这两个名字，接入 dsh 时用配置文件或 dsh `env:` 块 |
 | `CUA_PLUGIN_CONFIG` | `~/.cua-plugin/config.json` | 配置文件路径 |
 | `CUA_PLUGIN_GATEWAY_AUTH` | `x-api-key` | 鉴权头：`x-api-key` 或 `bearer` |
 | `CUA_DRIVER_BIN` / `CUA_DRIVER_ARGS` | `cua-driver` / `mcp` | driver 启动命令 |
@@ -402,6 +410,7 @@ export const GATEWAY = { baseUrl, targets }   // baseUrl 来自配置文件或�
 | `CUA_PLUGIN_MAX_STEPS` | `100` | 单次调用最多 turn 数（硬上限；调用方建议按 3–10 给预算） |
 | `CUA_PLUGIN_MAX_ELEMENTS` | `10000` | 单次 AX 遍历上限（按访问节点计，给小了会静默截断） |
 | `CUA_PLUGIN_TASK_TIMEOUT_MS` | `600000` | 整个任务的时间预算 |
+| `CUA_PLUGIN_CLIENT_TIMEOUT_MS` | `0`（不启用） | MCP 客户端单次 tool call 的硬超时；启用后实际预算取 `min(task, client - 余量)`，到点返回 `client_timeout` |
 | `CUA_PLUGIN_DECIDE_TIMEOUT_MS` | `30000` | 单次 S1 决策超时 |
 | `CUA_PLUGIN_CHAT_TIMEOUT_MS` | `30000` | 单次 S2 调用超时 |
 | `CUA_PLUGIN_DRIVER_TIMEOUT_MS` | `20000` | 单次 driver 调用超时 |

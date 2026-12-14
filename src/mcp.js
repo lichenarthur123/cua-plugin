@@ -5,14 +5,21 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 
 import { createRuntime, runCua } from "./index.js";
-import { statusOf } from "./loop.js";
+import { statusOf, taskBudget } from "./loop.js";
+import {
+  DSH_ENV_SCRUB_NOTE,
+  ENV_SCRUB,
+  gatewayKeyHint,
+  gatewaySetupHint,
+  loadGatewaySettings,
+} from "./config.js";
 
 const USAGE = [
   "cua-plugin: one MCP tool (cua_run) around a cloud System 2 + System 1 executor.",
   "Run src/mcp.js over stdio, or call cua_run from an MCP client.",
   "One task runs at a time per server process; cua_run is synchronous.",
   "Configure the gateway with node scripts/setup.mjs (writes ~/.cua-plugin/config.json), or set GATEWAY_BASE_URL and GW_KEY/CUA_CLOUD_API_KEY in the environment.",
-  "Environment also accepts CUA_PLUGIN_CONFIG (config file path), CUA_PLUGIN_GATEWAY_AUTH, CUA_DRIVER_BIN, CUA_DRIVER_ARGS, CUA_PLUGIN_* tuning knobs.",
+  "Environment also accepts CUA_PLUGIN_CONFIG (config file path), CUA_PLUGIN_GATEWAY_AUTH, CUA_PLUGIN_CLIENT_TIMEOUT_MS, CUA_DRIVER_BIN, CUA_DRIVER_ARGS, CUA_PLUGIN_* tuning knobs.",
 ].join("\n");
 
 // [环境变量名, 下限, 上限, 是否整数]；只覆盖默认值，缺省时用 index.js 的 DEFAULTS
@@ -25,6 +32,7 @@ const KNOBS = {
   verifyImageDimension: ["CUA_PLUGIN_VERIFY_IMAGE_DIM", 0, 4000, true],
   s2ThinkingBudget: ["CUA_PLUGIN_S2_THINKING_BUDGET", 0, 4000, true],
   taskTimeoutMs: ["CUA_PLUGIN_TASK_TIMEOUT_MS", 1000, 1800000, true],
+  clientTimeoutMs: ["CUA_PLUGIN_CLIENT_TIMEOUT_MS", 1000, 3600000, true],
   decideTimeoutMs: ["CUA_PLUGIN_DECIDE_TIMEOUT_MS", 1000, 60000, true],
   chatTimeoutMs: ["CUA_PLUGIN_CHAT_TIMEOUT_MS", 1000, 60000, true],
   driverTimeoutMs: ["CUA_PLUGIN_DRIVER_TIMEOUT_MS", 1000, 120000, true],
@@ -90,6 +98,55 @@ function createLog(env) {
   };
 }
 
+// 启动自检：把“实际生效的配置来源”和 dsh 相关的两个硬约束写到 stderr（stdout 是 MCP 通道）。
+// 只报来源，不打印 key 的值。
+export function startupNotes(env = process.env) {
+  const notes = [];
+  let settings = null;
+  try {
+    settings = loadGatewaySettings({ env });
+  } catch (err) {
+    notes.push(`config_invalid: ${err && err.message ? err.message : String(err)}`);
+  }
+  if (settings) {
+    const file = settings.file ? `${settings.file}${settings.fileExists ? "" : " (not found)"}` : "(disabled)";
+    notes.push(
+      `gateway config: file ${file}; baseUrl ${settings.sources.baseUrl || "unset"}; ` +
+        `apiKey ${settings.sources.apiKey || "unset"}; auth ${settings.auth}`,
+    );
+    if (!settings.baseUrl) notes.push(gatewaySetupHint(settings));
+    else if (!settings.apiKey) notes.push(gatewayKeyHint(settings));
+    else if (ENV_SCRUB.test(settings.sources.apiKey || "")) {
+      notes.push(`API key comes from ${settings.sources.apiKey}; ${DSH_ENV_SCRUB_NOTE}`);
+    }
+  }
+
+  let overrides = {};
+  try {
+    overrides = envOverrides(env);
+  } catch (err) {
+    notes.push(`config_invalid: ${err && err.message ? err.message : String(err)}`);
+  }
+  const budget = taskBudget(overrides);
+  if (budget.clientTimeoutMs) {
+    notes.push(
+      budget.source === "client"
+        ? `timeouts: client ${budget.clientTimeoutMs} ms; plugin task budget ${budget.budgetMs} ms; ` +
+            "a slow goal returns needs_input/client_timeout before the client kills the call"
+        : `timeouts: client ${budget.clientTimeoutMs} ms, task budget ${budget.budgetMs} ms; ` +
+            "the task budget wins, the client timeout leaves room",
+    );
+  } else {
+    notes.push(
+      `timeouts: task budget ${budget.budgetMs} ms, no client timeout declared; if your MCP client caps a tool call ` +
+        "(DeepSeek Harness toolCallTimeoutMs defaults to 60000 ms), set CUA_PLUGIN_CLIENT_TIMEOUT_MS just below " +
+        "that or raise the client cap, or a slow goal is killed as MCP_TIMEOUT",
+    );
+  }
+  notes.push("tool name: cua_run (dsh shows it as mcp__<serverName>__cua_run, e.g. mcp__cua__cua_run)");
+  return notes;
+}
+
 // ---- cua_run：对外的唯一工具 ----
 
 const MAX_TASK_CHARS = 500;
@@ -131,6 +188,8 @@ export const cuaRunTool = {
     "Execute ONE short computer-use goal on the local desktop, synchronously. A goal is a predictable sequence " +
     "inside one window and may take several internal turns. You choose the goal boundary, and this tool keeps no " +
     "memory between calls, so the boundary decides how much work one call carries.\n\n" +
+    "CALLING NAME: this server registers the tool as `cua_run`. Clients that namespace MCP tools (DeepSeek Harness) " +
+    "show it as `mcp__<serverName>__cua_run`, for example `mcp__cua__cua_run`; arguments and results are unchanged.\n\n" +
     "WHERE TO DRAW THE BOUNDARY\n" +
     "- One goal: you can list the full action sequence from the current screen and no step changes what comes next " +
     "(form fills, calculations, fixed dialogs, known shortcut chains). Extra calls add latency and round-trips but " +
@@ -144,6 +203,10 @@ export const cuaRunTool = {
     "result.\" Bad goal: \"Buy the cheapest laptop and pay\" (unknown pages, irreversible). Bad split: one goal per " +
     "keystroke of a calculator.\n\n" +
     "Sizing: set max_steps to the expected action count + 1 (3-10 typical), not 1. 100 is the hard ceiling.\n\n" +
+    "TIME BUDGET: one goal may run up to the plugin's task budget (600 s by default). MCP clients often cap each " +
+    "tool call (DeepSeek Harness toolCallTimeoutMs defaults to 60 s) and kill it as MCP_TIMEOUT. If your client has " +
+    "such a cap, raise it above 600000 ms, or set CUA_PLUGIN_CLIENT_TIMEOUT_MS just below the client cap: the plugin " +
+    "then stops itself with status needs_input and reason client_timeout, keeping the progress it made.\n\n" +
     "Each turn observes the window (screenshot + accessibility tree), System 2 plans one action, System 1 picks an " +
     "element, cua-driver performs it, and the result is verified. One task at a time per server process: a " +
     "concurrent call returns `needs_input: busy`.\n\n" +
@@ -340,7 +403,17 @@ export function createProtocol({
     },
     async "tools/call"(params, context = {}) {
       const name = params && params.name;
-      if (name !== cuaRunTool.name) throw fail("invalid_request", `unknown tool: ${String(name)}`);
+      // 有的客户端会把命名空间一起发回来（mcp__cua__cua_run）；只要求最后一段是 cua_run，
+      // 避免升级客户端后因为前缀变化整条链路失效。
+      const known =
+        name === cuaRunTool.name || (typeof name === "string" && name.endsWith(`__${cuaRunTool.name}`));
+      if (!known) {
+        throw fail(
+          "invalid_request",
+          `unknown tool: ${String(name)}; this server exposes "${cuaRunTool.name}" ` +
+            "(DeepSeek Harness shows it as mcp__<serverName>__cua_run, e.g. mcp__cua__cua_run)",
+        );
+      }
       const args = params && params.arguments && typeof params.arguments === "object" ? params.arguments : {};
 
       const controller = new AbortController();
@@ -559,10 +632,10 @@ export function createServer({ env = process.env, runtimeFactory = createRuntime
 }
 
 export async function main() {
+  const notes = startupNotes();
+  for (const note of notes) process.stderr.write(`cua-plugin: ${note}\n`);
   const server = createServer();
-  if (server.configError) {
-    process.stderr.write(`cua-plugin: ${server.configError.message}\n${USAGE}\n`);
-  }
+  if (server.configError) process.stderr.write(`${USAGE}\n`);
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;
